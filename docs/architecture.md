@@ -4,7 +4,7 @@
 > bout. Les renvois pointent vers le code (chemins cliquables) et les ADRs
 > (`docs/adr/`) pour les décisions. État au contrat FFI **v15** (voir
 > `.release-please-manifest.json` / `CHANGELOG.md` pour la version de release
-> — elle dérive, pas de version en dur ici, cf. `CLAUDE.md`).
+> — elle dérive, pas de version en dur ici, cf. [`status.md`](status.md)).
 
 ## 1. Ce que c'est, en une phrase
 
@@ -705,7 +705,7 @@ Autour, trois mécanismes d'écosystème :
 ## 8. La frontière FFI : le contrat v15
 
 La surface UniFFI de [`ffi.rs`](../crates/champinium-core/src/ffi.rs) est
-**le contrat** entre le noyau et les fronts (tableau exhaustif et protocole de
+**le contrat** entre le noyau et les fronts (tableau exhaustif dans [`ffi-contract.md`](ffi-contract.md), protocole de
 changement dans [`AGENTS.md`](../AGENTS.md)). Ce qui la caractérise :
 
 - **Async de bout en bout** : les méthodes réseau sont des `async fn` tokio
@@ -893,8 +893,9 @@ qui compte vit dans le réseau, chaque nœud n'en garde qu'une vue.
 
 ## 12. Carte des documents
 
-- [`CLAUDE.md`](../CLAUDE.md) — principes + état d'avancement (source de vérité).
-- [`AGENTS.md`](../AGENTS.md) — contrat FFI (tableau v15) + garde-fous d'équipe.
+- [`AGENTS.md`](../AGENTS.md) — principes, garde-fous, règles d'équipe et protocole de contrat.
+- [`status.md`](status.md) — état d'avancement (source de vérité).
+- [`ffi-contract.md`](ffi-contract.md) — contrat FFI (tableau v15).
 - [`docs/adr/`](adr/) — décisions : libp2p vs iroh (0001), modération côté
   nœud (0002, partiellement remplacé par 0011), feeds signés (0003), transport
   de blocs (0006), IPNS (0007), stockage froid Arweave (0008), lecture

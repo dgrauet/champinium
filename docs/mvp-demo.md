@@ -9,7 +9,7 @@ par le réseau) — sur une même machine en `127.0.0.1`, ou sur des machines
 séparées en remplaçant les adresses.
 
 > Historique : la démo Phase 3 (2026-07-04, v0.2.0) déroulait un enchaînement
-> voisin via seed-what-you-consume (voir `CLAUDE.md`, État actuel, Phase 3).
+> voisin via seed-what-you-consume (voir [`status.md`](status.md), Phase 3).
 > Ce document a été réécrit pour le nouveau mécanisme de persistance (channels
 > lot c) : le contenu n'est plus retenu par un spectateur de passage, mais par
 > un abonné, sous quota, avec éviction et pins explicites — voir

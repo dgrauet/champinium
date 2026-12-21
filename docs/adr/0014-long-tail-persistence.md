@@ -117,7 +117,7 @@ persiste dans `.seed_watched`, défaut `false`, effet **immédiat** —
 contrairement à `set_mdns` de l'ADR 0013 qui n'agit qu'au prochain
 démarrage, car ici seule la politique de stockage des futures sessions de
 lecture change, pas la construction du swarm). Voir
-[`AGENTS.md`](../../AGENTS.md).
+[`docs/ffi-contract.md`](../ffi-contract.md).
 
 ## Conséquences
 

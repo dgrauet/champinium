@@ -165,4 +165,4 @@ socle de confiance pour les signalements.
 ## Contrat FFI
 
 Inchangé, v15. Aucune méthode, aucun type et aucun callback UniFFI n'est
-ajouté par cet ADR — voir [`AGENTS.md`](../../AGENTS.md).
+ajouté par cet ADR — voir [`docs/ffi-contract.md`](../ffi-contract.md).

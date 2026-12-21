@@ -18,7 +18,7 @@ le contrat (`CONTRACT_VERSION`).
 
 ## Interfaces
 
-- **Produit** : la surface UniFFI (le contrat — tableau dans `/AGENTS.md`).
+- **Produit** : la surface UniFFI (le contrat — tableau dans `/docs/ffi-contract.md`).
   Actuellement v0 : `core_version`, `contract_version`, `core_handshake` (async).
 - **Consomme** : le format de denylist signée défini par l'agent INFRA
   (`deny/`) — le noyau **applique** les denylists, l'INFRA en définit le format.
@@ -39,7 +39,7 @@ le contrat (`CONTRACT_VERSION`).
 ## Règles spécifiques
 
 - Toute évolution de la surface UniFFI : incrémenter `CONTRACT_VERSION`, mettre à
-  jour le tableau du contrat dans `/AGENTS.md`, commit préfixé
+  jour le tableau du contrat dans `/docs/ffi-contract.md`, commit préfixé
   `core: contract vN -> vN+1`.
 - Aucun chemin de code ne doit permettre d'ingérer ou de reseeder un contenu
   matché par la modération. La modération n'est pas optionnelle.

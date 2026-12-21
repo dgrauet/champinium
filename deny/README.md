@@ -122,7 +122,7 @@ champinium-cli denylist publish ./liste.json --peer <multiaddr-pair>
   cesser de suivre un éditeur tiers), `denylist show <fichier>` (vérifie et
   affiche une liste signée).
 
-## 5. Application (checkpoints — voir CLAUDE.md / SPEC noyau)
+## 5. Application (checkpoints — voir AGENTS.md / SPEC noyau)
 
 1. **Ingestion** (`Node::add`) : un contenu matché (CID ou clé) est refusé —
    ni stocké, ni annoncé.

@@ -76,7 +76,7 @@ changement de comportement pour les nœuds déjà installés.
 `add_bootstrap(multiaddr)` (async, `InvalidInput` sans `/p2p/`) ;
 `bootstraps() -> Vec<String>` (sync), `mdns_enabled() -> bool` /
 `set_mdns(enabled)` (sync, effet au prochain démarrage — documenté côté FFI).
-Voir [`AGENTS.md`](../../AGENTS.md).
+Voir [`docs/ffi-contract.md`](../ffi-contract.md).
 
 ## Conséquences
 

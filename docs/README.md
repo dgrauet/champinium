@@ -2,9 +2,10 @@
 
 Documentation Champinium. À étoffer à mesure des phases.
 
-- Architecture de référence et phasing : voir le spec de design
-  (`~/Work/.superpowers/champinium/specs/2026-06-24-bootstrap-architecture.md`,
-  artefact local hors repo) et [`../CLAUDE.md`](../CLAUDE.md).
+- Architecture de référence et phasing : [`architecture.md`](architecture.md),
+  [`../AGENTS.md`](../AGENTS.md) et [`status.md`](status.md) (le spec de design
+  initial est un artefact local hors repo).
+- Contrat FFI (surface UniFFI, tableau exhaustif) : [`ffi-contract.md`](ffi-contract.md).
 
 À documenter au fil de l'eau :
 - Procédure pour faire tourner son propre bootstrap / relay (Phase 1/4).

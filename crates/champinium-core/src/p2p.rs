@@ -1431,7 +1431,7 @@ impl Node {
     /// émet le tic de modération.
     ///
     /// **L'éditeur projet ne peut pas être retiré** : la denylist par défaut
-    /// est un garde-fou non désactivable (CLAUDE.md, ADR 0011). La demande est
+    /// est un garde-fou non désactivable (AGENTS.md, ADR 0011). La demande est
     /// refusée par `CoreError::Moderation` — un refus de format/politique, pas
     /// un refus de contenu (qui serait `Moderated`).
     pub async fn unsubscribe_denylist_issuer(&self, issuer: PeerId) -> CoreResult<()> {
@@ -5677,7 +5677,7 @@ mod tests {
 
     /// Les éditeurs de denylist souscrits survivent à un redémarrage, et
     /// l'éditeur PROJET est à la fois présent d'office et non retirable —
-    /// c'est le garde-fou non désactivable de CLAUDE.md.
+    /// c'est le garde-fou non désactivable d'AGENTS.md.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn denylist_issuers_persist_and_project_is_locked() {
         let dir = tempfile::tempdir().unwrap();
