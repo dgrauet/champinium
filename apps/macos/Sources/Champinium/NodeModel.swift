@@ -391,8 +391,8 @@ final class NodeModel: ObservableObject {
     }
 
     private func refreshStream(id: UInt64) {
-        guard id == currentStreamId, let node else { return }
-        guard let st = try? node.streamStatus(id: id) else { return }
+        guard id == currentStreamId, let node,
+              let st = try? node.streamStatus(id: id) else { return }
         if let reason = st.failedReason {
             status = "lecture interrompue : \(reason)"
             streamProgress = ""

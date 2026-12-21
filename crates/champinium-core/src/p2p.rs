@@ -204,22 +204,34 @@ pub struct BlockRequest(pub Vec<u8>);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockResponse(pub Option<Vec<u8>>);
 
-#[derive(NetworkBehaviour)]
-struct Behaviour {
-    kademlia: kad::Behaviour<MemoryStore>,
-    identify: identify::Behaviour,
-    ping: ping::Behaviour,
-    blocks: request_response::cbor::Behaviour<BlockRequest, BlockResponse>,
-    gossipsub: gossipsub::Behaviour,
-    // NAT traversal : client de circuit relay v2 + hole punching DCUtR.
-    relay_client: relay::client::Behaviour,
-    dcutr: dcutr::Behaviour,
-    /// Découverte locale (réseau physique) — débrayable (tâche 2), défaut
-    /// actif pour [`Node::open`] (fronts, CLI) seulement ; inactif sauf
-    /// dotfile explicite pour [`Node::new`]/`with_moderation*` (démons,
-    /// tests). `Toggle::from(None)` n'ouvre aucun socket multicast.
-    mdns: Toggle<mdns::tokio::Behaviour>,
+// Rust 1.100 aliases `Infallible` to `!`, so the code `#[derive(NetworkBehaviour)]`
+// generates for sub-behaviours whose `ToSwarm` is uninhabited (`Toggle<…>`, relay
+// client…) is now flagged by `unreachable_code`, denied in CI. The lint is allowed on
+// this module only: it holds the struct and the generated impl, nothing else.
+// Upstream: https://github.com/libp2p/rust-libp2p/issues/6600 — remove the module once
+// libp2p-swarm-derive stops emitting the unreachable call.
+#[allow(unreachable_code)]
+mod behaviour {
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    pub(super) struct Behaviour {
+        pub(super) kademlia: kad::Behaviour<MemoryStore>,
+        pub(super) identify: identify::Behaviour,
+        pub(super) ping: ping::Behaviour,
+        pub(super) blocks: request_response::cbor::Behaviour<BlockRequest, BlockResponse>,
+        pub(super) gossipsub: gossipsub::Behaviour,
+        // NAT traversal : client de circuit relay v2 + hole punching DCUtR.
+        pub(super) relay_client: relay::client::Behaviour,
+        pub(super) dcutr: dcutr::Behaviour,
+        /// Découverte locale (réseau physique) — débrayable (tâche 2), défaut
+        /// actif pour [`Node::open`] (fronts, CLI) seulement ; inactif sauf
+        /// dotfile explicite pour [`Node::new`]/`with_moderation*` (démons,
+        /// tests). `Toggle::from(None)` n'ouvre aucun socket multicast.
+        pub(super) mdns: Toggle<mdns::tokio::Behaviour>,
+    }
 }
+use behaviour::{Behaviour, BehaviourEvent};
 
 impl Behaviour {
     fn new(key: &Keypair, relay_client: relay::client::Behaviour, mdns_enabled: bool) -> Self {
