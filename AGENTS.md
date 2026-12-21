@@ -1,226 +1,240 @@
 # AGENTS.md — Champinium
 
-Plateforme de partage P2P de contenu à provenance déclarée (vidéo, image,
-audio) : chaque publication dit, signée par son créateur, si elle est générée
-par IA, assistée, capturée ou non déclarée — une affirmation, pas une preuve
-(ADR 0010). UX esprit Popcorn Time ; architecture à l'opposé : **natif, pas
-Electron ; décentralisé jusque dans la découverte, pas d'API centrale.**
+P2P sharing platform for content with declared provenance (video, image, audio): every
+publication states, signed by its creator, whether it is AI-generated, AI-assisted,
+captured or undeclared — a claim, not a proof (ADR 0010). Popcorn Time-like UX, opposite
+architecture: **native, not Electron; decentralised down to discovery, no central API.**
 
-> Ce fichier est lu par tous les agents de code (`CLAUDE.md` en est un lien).
-> État d'avancement détaillé : [`docs/status.md`](docs/status.md). Tableau du
-> contrat FFI : [`docs/ffi-contract.md`](docs/ffi-contract.md). Le spec
-> d'architecture initial est un artefact de design local, hors repo.
+> Every coding agent reads this file (`CLAUDE.md` is a symlink to it).
+> Detailed progress: [`docs/status.md`](docs/status.md). FFI contract table:
+> [`docs/ffi-contract.md`](docs/ffi-contract.md). The initial architecture spec is a local
+> design artefact, outside the repo.
 
-## Principes directeurs NON négociables
+## NON-negotiable principles
 
-1. **Natif intégral, 3 OS.** Pas de webview / Electron / Tauri.
+1. **Fully native, 3 OSes.** No webview / Electron / Tauri.
    macOS = Swift/SwiftUI · Windows = C#/WinUI 3 · Linux = GTK4 (gtk-rs).
-2. **Décentralisé & stateless au maximum.** Aucun composant central obligatoire :
-   pas de DB serveur, pas d'API stateful, pas de stockage qu'on possède. Tout état
-   vit dans le réseau ou en cache local. Bootstrap & relay résiduels = SANS ÉTAT,
-   multipliables trivialement par n'importe qui.
+2. **Decentralised & as stateless as possible.** No mandatory central component: no server
+   DB, no stateful API, no storage we own. All state lives in the network or in a local
+   cache. The remaining bootstrap & relay nodes are STATELESS and trivially multipliable
+   by anyone.
 
-## Architecture : noyau Rust partagé + 3 fronts natifs
+## Architecture: shared Rust core + 3 native fronts
 
-Toute la logique vit dans **`crates/champinium-core`** (Rust, tokio/libp2p),
-exposée aux UI via **UniFFI**. Le ×3 ne touche QUE la présentation — **aucune
-logique métier dans les fronts.**
+All logic lives in **`crates/champinium-core`** (Rust, tokio/libp2p), exposed to the UIs
+through **UniFFI**. The ×3 only touches presentation — **no business logic in the fronts.**
 
-- **P2P** : rust-libp2p (TCP/QUIC) — Kademlia (provider records de racines,
-  protocole dédié), gossipsub, bitswap, relay-v2 + DCUtR, identify/ping.
-- **Discovery** : provider records Kademlia par racine (qui détient quel
-  manifeste/CID de tag — pas chaque segment, voir ADR 0012).
-- **Feeds** : records gossip signés (primaire) + IPNS durable (différé post-MVP).
-- **Catalogue** : CRDT *maison* reconstruit localement par écoute gossipsub.
-- **Stockage** : content-addressed (CID) + cache LRU local.
-- **Identité** : Ed25519 → PeerID/DID. Tout contenu et tout feed est SIGNÉ.
-- **Lecture** : native par OS — AVPlayer / Media Foundation / GStreamer (pas de hls.js).
-- **Modération** : moteur côté nœud, deux checkpoints, denylists signées (voir plus bas).
+- **P2P**: rust-libp2p (TCP/QUIC) — Kademlia (provider records for roots, dedicated
+  protocol), gossipsub, bitswap, relay-v2 + DCUtR, identify/ping.
+- **Discovery**: Kademlia provider records per root (who holds which manifest / tag CID —
+  not every segment, see ADR 0012).
+- **Feeds**: signed gossip records (primary) + durable IPNS (deferred past the MVP).
+- **Catalogue**: *home-made* CRDT rebuilt locally by listening to gossipsub.
+- **Storage**: content-addressed (CID) + local LRU cache.
+- **Identity**: Ed25519 → PeerID/DID. All content and every feed is SIGNED.
+- **Playback**: native per OS — AVPlayer / Media Foundation / GStreamer (no hls.js).
+- **Moderation**: node-side engine, two checkpoints, signed denylists (see below).
 
 ## Bindings
 
-- Source unique de vérité = `champinium-core`. Bindings **générés au build**
-  (jamais commités, voir `.gitignore`).
-- Swift : UniFFI → XCFramework. C# : `uniffi-bindgen-cs`. Linux/GTK : consomme le
-  crate Rust directement (pas de FFI).
-- ⚠️ **Async via FFI = risque technique #1.** Toute fonction async ou stream
-  d'événements exposée doit être prototypée et testée TÔT vers Swift ET C#.
+- Single source of truth = `champinium-core`. Bindings are **generated at build time**
+  (never committed, see `.gitignore`).
+- Swift: UniFFI → XCFramework. C#: `uniffi-bindgen-cs`. Linux/GTK: uses the Rust crate
+  directly (no FFI).
+- ⚠️ **Async over FFI = technical risk #1.** Any async function or event stream exposed
+  must be prototyped and tested EARLY towards Swift AND C#.
+- C#: everything `uniffi-bindgen-cs` generates (`bindings/csharp/champinium_core.cs`) is
+  **`internal`**. A `public` property of a `public` view-model class whose type comes from
+  the binding fails with CS0053 ("Inconsistent accessibility"), followed by cascading
+  `WMC0001 Unknown type` errors in the XAML: declare such properties `internal` (XAML only
+  binds public strings/bools), or expose a derived string. This only surfaces in the
+  `windows-app` CI job.
 
-## Conventions par langage
+## Conventions per language
 
-- **Rust (core, cli, bootstrap, relay, GTK)** : edition 2021, `cargo fmt` +
-  `cargo clippy -- -D warnings` propres avant commit. Erreurs via `thiserror`/
-  `anyhow` (jamais d'`unwrap()` sur chemin réseau). Async = tokio. Types exposés
-  via UniFFI annotés `#[uniffi::export]` / `#[derive(uniffi::*)]`.
-- **Swift (macOS)** : SwiftUI, pas de logique métier (délègue au core). `swiftformat` (config apps/macos/.swiftformat, lint en CI).
-- **C# (Windows)** : WinUI 3, MVVM léger, async/await sur les fns du core.
-- **Tout front** : si tu écris de la logique non-présentation dans un front,
-  c'est un bug d'architecture — remonte-la dans le core.
+- **Rust (core, cli, bootstrap, relay, GTK)**: edition 2021, clean `cargo fmt` +
+  `cargo clippy -- -D warnings` before committing. Errors via `thiserror`/`anyhow`
+  (never `unwrap()` on a network path). Async = tokio. Types exposed through UniFFI carry
+  `#[uniffi::export]` / `#[derive(uniffi::*)]`.
+- **Swift (macOS)**: SwiftUI, no business logic (delegates to the core). `swiftformat`
+  (config `apps/macos/.swiftformat`, linted in CI).
+- **C# (Windows)**: WinUI 3, light MVVM, async/await on the core's functions.
+- **Every front**: non-presentation logic in a front is an architecture bug — move it into
+  the core.
 
-## Modération — garde-fou OBLIGATOIRE (ne pas désactiver)
+## Moderation — MANDATORY safeguard (never disable)
 
-La suppression centrale est impossible par construction → modération côté nœud,
-**active par défaut** :
-- **Checkpoint #1 (ingestion locale)** : hash-match vs bases connues → refus si match.
-- **Checkpoint #2 (réception, AVANT tout reseed)** : hash-match + denylists signées
-  souscrites → DROP, pas de reseed, signalement P2P. S'applique quelle que soit la
-  source (l'interop IPFS public expose à du contenu de pairs non-Champinium).
-- **Clé projet compilée, liste récupérée par le réseau** (ADR 0011) : le
-  binaire n'embarque qu'une **ancre de confiance** (`deny/project.issuer`, le
-  PeerId de l'éditeur de la liste projet), non retirable et non désactivable ;
-  la liste signée elle-même est un record DHT (`champinium-denylist/v3`,
-  `seq` signé, LWW) récupéré et mis à jour sans nouvelle release. Modèle
-  fédéré (subjectif par nœud) au-delà de l'éditeur projet.
+Central deletion is impossible by construction → node-side moderation, **on by default**:
+- **Checkpoint #1 (local ingestion)**: hash match against known databases → refused on a
+  match.
+- **Checkpoint #2 (reception, BEFORE any reseed)**: hash match + subscribed signed
+  denylists → DROP, no reseed, P2P report. Applies whatever the source (public IPFS interop
+  exposes non-Champinium peers' content).
+- **Compiled project key, list fetched from the network** (ADR 0011): the binary only
+  embeds a **trust anchor** (`deny/project.issuer`, the PeerId of the project list's
+  issuer), which can be neither removed nor disabled; the signed list itself is a DHT
+  record (`champinium-denylist/v3`, signed `seq`, LWW) fetched and updated without a new
+  release. Federated (per-node, subjective) model beyond the project issuer.
 
-## Risques classés
+## Ranked risks
 
-1. **Persistance** — contenu sans seeder disparaît. Mitigation : seed proactif
-   des abonnés (chaque abonné retient et resert ce qu'il suit, sous quota,
-   éviction à deux étages) + seed opt-in de ce que je regarde, hors abonnement
-   (`seed_watched`, ADR 0014) + pins (contenu propre auto-épinglé, plus tout
-   manifeste épinglé manuellement) ; maintenance (réannonce des racines +
-   republication des feeds) **intégrée au nœud**, démarrée au premier
-   `listen` quel que soit son porteur (front, CLI, démon), première passe dès
-   qu'un premier pair est connecté (bootstrap, mDNS ou connexion manuelle) —
-   jamais de passe ni de log de succès sans pair — un nœud GUI redémarré
-   resert ce qu'il détient sans qu'aucun démon tourne (ADR 0014) ; cold storage optionnel
-   Arweave (ADR 0008) livré côté cœur+CLI (CS-a) derrière la feature opt-in
-   `cold-storage` **en repli de récupération CID-vérifié seul** (archivage
-   différé, voir « État actuel ») — voir « État actuel ».
-2. **Async FFI** — async/streams tokio → Swift ET C#. Mitigé par le spike Phase 0.
-3. **Modération décentralisée** — deux checkpoints, denylists signées.
-4. **Recherche décentralisée non résolue** — tags DHT + index local ; limites assumées.
-5. **Coûts vidéo** — cold storage opt-in (CS-a, feature `cold-storage`) livré en
-   **repli de récupération seul** ; l'archivage créateur-paie (par publication
-   choisie, devis affiché) reste conçu (ADR 0008) mais **différé** faute de
-   crate `rsa` sans CVE.
-6. **NAT traversal** — relay-v2 + DCUtR ; relays stateless multipliables.
-7. **Signature multi-OS** — notarisation Apple / Authenticode / Flatpak (Phase 6).
-8. **Maintenance ×3 UI** — mitigée par zéro logique dans les fronts.
+1. **Persistence** — content without a seeder disappears. Mitigation: proactive seeding by
+   subscribers (each subscriber keeps and re-serves what it follows, under quota, two-stage
+   eviction) + opt-in seeding of what I watch outside subscriptions (`seed_watched`,
+   ADR 0014) + pins (own content auto-pinned, plus any manually pinned manifest);
+   maintenance (root re-announcement + feed republication) **built into the node**, started
+   on the first `listen` whoever holds it (front, CLI, daemon), first pass as soon as a
+   first peer is connected (bootstrap, mDNS or manual connection) — never a pass or a
+   success log without a peer — so a restarted GUI node re-serves what it holds with no
+   daemon running (ADR 0014); optional Arweave cold storage (ADR 0008) shipped in core + CLI
+   (CS-a) behind the opt-in `cold-storage` feature **as a CID-verified retrieval fallback
+   only** (archiving deferred, see "Current state").
+2. **Async FFI** — tokio async/streams → Swift AND C#. Mitigated by the Phase 0 spike.
+3. **Decentralised moderation** — two checkpoints, signed denylists.
+4. **Decentralised search is unsolved** — DHT tags + local index; limits accepted.
+5. **Video costs** — opt-in cold storage (CS-a, `cold-storage` feature) shipped as a
+   **retrieval fallback only**; creator-pays archiving (per chosen publication, quote shown)
+   stays designed (ADR 0008) but **deferred** for lack of a CVE-free `rsa` crate.
+6. **NAT traversal** — relay-v2 + DCUtR; stateless, multipliable relays.
+7. **Multi-OS signing** — Apple notarisation / Authenticode / Flatpak (Phase 6).
+8. **×3 UI maintenance** — mitigated by zero logic in the fronts.
 
-## Structure de répertoires
+## Directory layout
 
 ```
-crates/champinium-core/   noyau Rust partagé (UniFFI) — TOUTE la logique
-crates/champinium-cli/    outil debug (Phase 1+)
-infra/bootstrap/          nœud rendez-vous stateless
-infra/relay/              relay NAT stateless
+crates/champinium-core/   shared Rust core (UniFFI) — ALL the logic
+crates/champinium-cli/    debug tool (Phase 1+)
+infra/bootstrap/          stateless rendezvous node
+infra/relay/              stateless NAT relay
 apps/macos/               SwiftUI (SwiftPM/Xcode)
 apps/windows/             WinUI 3 (.sln, C#)
 apps/linux/               GTK4 (gtk-rs)
-bindings/                 généré au build (gitignoré)
-deny/                     ancre de confiance de modération (clé projet compilée)
+bindings/                 generated at build time (git-ignored)
+deny/                     moderation trust anchor (compiled project key)
 docs/                     documentation
-packaging/flatpak/        manifeste Flatpak du front Linux (Phase 6)
+packaging/flatpak/        Flatpak manifest of the Linux front (Phase 6)
 ```
 
 ## Build
 
-`just` orchestre tout. `just build-core` compile le noyau ; `just gen-swift` /
-`just gen-csharp` régénèrent les bindings ; `just check` lance fmt+clippy+tests.
-Voir le `justfile` à la racine.
+`just` orchestrates everything. `just build-core` builds the core; `just gen-swift` /
+`just gen-csharp` regenerate the bindings; `just check` runs fmt + clippy + tests;
+`just macos-build` builds the macOS app. See the root `justfile`.
 
-## État actuel
+- The GTK front (`--features gui`) builds on macOS (GTK4 + GStreamer found by
+  `pkg-config`): run `cargo clippy -p champinium-linux --features gui -- -D warnings`
+  before relying on the `linux-gui` CI job. The Windows front is only validated by the
+  `windows-app` CI job.
+- `xcodebuild -create-xcframework` may need `xcodebuild -runFirstLaunch` after an Xcode
+  update ("failed to load a required plug-in").
+- CI tracks the latest `stable` (`rust-toolchain.toml`). With an older local toolchain,
+  `cargo update -p <crate>` can downgrade unrelated entries through the MSRV-aware resolver:
+  `rustup update stable` first.
 
-L'avancement détaillé (phases faites, en cours, réserves, dernière release)
-est dans [`docs/status.md`](docs/status.md) : le lire avant de travailler sur
-une phase, le mettre à jour quand elle avance.
+## Tests
 
-## Règle de coordination : LE CONTRAT EST LA FRONTIÈRE UniFFI
+`crates/champinium-core/tests/proactive_seed.rs`
+(`quota_pressure_reaches_a_fixpoint_without_oscillation`,
+`subscribing_proactively_seeds_publication_without_any_read`) fails intermittently on
+`test (windows-latest)` only: rerun the job before suspecting a regression. The slow runner
+catches one swap before the fixpoint (quota eviction doesn't call `stop_providing`, so the
+local node counts in the first item's replication).
 
-La **surface UniFFI** du noyau (fonctions/types annotés `#[uniffi::export]` /
-`#[derive(uniffi::*)]` dans `crates/champinium-core`) est le **contrat partagé**.
+## Current state
 
-- Les agents UI codent **CONTRE ce contrat**, jamais contre l'implémentation.
-- **Seul l'agent NOYAU** modifie la surface UniFFI. Il la **versionne**
-  (`CONTRACT_VERSION` dans `lib.rs`).
-- Les agents UI **ne modifient JAMAIS** le noyau. S'ils ont besoin d'une
-  capacité absente, ils **ouvrent une demande de changement de contrat** (voir
-  protocole plus bas) — ils ne contournent pas via du code natif ad hoc.
+Detailed progress (phases done, in progress, caveats, latest release) is in
+[`docs/status.md`](docs/status.md): read it before working on a phase, update it as the
+phase moves.
 
-Le tableau exhaustif du contrat actuel est dans
-[`docs/ffi-contract.md`](docs/ffi-contract.md).
+## Coordination rule: THE CONTRACT IS THE UniFFI BOUNDARY
 
-## Mapping périmètre d'agent → répertoires du repo
+The core's **UniFFI surface** (functions/types annotated `#[uniffi::export]` /
+`#[derive(uniffi::*)]` in `crates/champinium-core`) is the **shared contract**.
 
-| Agent | Répertoires possédés | SPEC |
+- UI agents code **AGAINST this contract**, never against the implementation.
+- **Only the CORE agent** changes the UniFFI surface. It **versions** it
+  (`CONTRACT_VERSION` in `lib.rs`).
+- UI agents **NEVER change** the core. When they need a missing capability, they **open a
+  contract change request** (see the protocol below) — no ad hoc native workaround.
+
+The full table of the current contract is in [`docs/ffi-contract.md`](docs/ffi-contract.md).
+
+## Agent scope → repo directories
+
+| Agent | Owned directories | SPEC |
 |---|---|---|
-| **NOYAU** (`rust-core`) | `crates/champinium-core/`, `crates/champinium-cli/` | [`crates/champinium-core/SPEC.md`](crates/champinium-core/SPEC.md) |
+| **CORE** (`rust-core`) | `crates/champinium-core/`, `crates/champinium-cli/` | [`crates/champinium-core/SPEC.md`](crates/champinium-core/SPEC.md) |
 | **macOS** | `apps/macos/` | [`apps/macos/SPEC.md`](apps/macos/SPEC.md) |
 | **Windows** | `apps/windows/` | [`apps/windows/SPEC.md`](apps/windows/SPEC.md) |
 | **Linux** | `apps/linux/` | [`apps/linux/SPEC.md`](apps/linux/SPEC.md) |
 | **INFRA & BUILD** | `infra/`, `deny/`, `justfile`, CI, packaging | [`infra/SPEC.md`](infra/SPEC.md) |
 
-> Note : le périmètre « rust-core » du plan correspond au crate
-> `crates/champinium-core` (le crate n'est pas renommé pour éviter de casser le
-> câblage du workspace). `bootstrap`/`relay` vivent sous `infra/`.
+> Note: the plan's "rust-core" scope is the `crates/champinium-core` crate (not renamed, to
+> keep the workspace wiring intact). `bootstrap`/`relay` live under `infra/`.
 
-## Les 5 agents
+## The 5 agents
 
-1. **AGENT NOYAU** — P2P (libp2p), DHT, stockage content-addressed, feeds signés,
-   catalogue CRDT, orchestration ffmpeg, moteur de modération, identité/clés.
-   **SEUL propriétaire de la surface UniFFI** ; définit et versionne le contrat.
-   Responsable des tests du noyau et du prototype async-FFI précoce.
-2. **AGENT macOS** — SwiftUI ; consomme les bindings Swift générés ; lecture
-   AVPlayer ; agent **launchd** pour le seeding hors UI.
-3. **AGENT Windows** — C#/WinUI 3 ; consomme `uniffi-bindgen-cs` ; lecture Media
-   Foundation ; **Windows Service** pour le seeding hors UI.
-4. **AGENT Linux** — GTK4/gtk-rs ; consomme le crate **directement** (pas de
-   FFI) ; lecture GStreamer ; **systemd user service** pour le seeding hors UI.
-5. **AGENT INFRA & BUILD** — bootstrap & relay **stateless** (+ doc « lance le
-   tien ») ; format/publication des **denylists signées** + denylist par défaut ;
-   orchestration du build (justfile : noyau → 3 jeux de bindings → 3 apps) ; CI
-   multi-OS ; packaging/signature (doc).
+1. **CORE AGENT** — P2P (libp2p), DHT, content-addressed storage, signed feeds, CRDT
+   catalogue, ffmpeg orchestration, moderation engine, identity/keys.
+   **SOLE owner of the UniFFI surface**; defines and versions the contract.
+   Owns the core's tests and the early async-FFI prototype.
+2. **macOS AGENT** — SwiftUI; consumes the generated Swift bindings; AVPlayer playback;
+   **launchd** agent for seeding outside the UI.
+3. **Windows AGENT** — C#/WinUI 3; consumes `uniffi-bindgen-cs`; Media Foundation
+   playback; **Windows Service** for seeding outside the UI.
+4. **Linux AGENT** — GTK4/gtk-rs; uses the crate **directly** (no FFI); GStreamer
+   playback; **systemd user service** for seeding outside the UI.
+5. **INFRA & BUILD AGENT** — **stateless** bootstrap & relay (+ "run your own" doc);
+   format/publication of the **signed denylists** + default denylist; build orchestration
+   (justfile: core → 3 binding sets → 3 apps); multi-OS CI; packaging/signing (doc).
 
-## Garde-fous communs à TOUS les agents
+## Safeguards shared by ALL agents
 
-- **Modération par défaut, non contournable.** Aucun agent ne produit de chemin
-  de code qui contourne le hash-matching à l'ingestion ou le respect des
-  denylists. **Le reseed d'un contenu matché est interdit par design.**
-- **Décentralisé / stateless.** Aucun agent n'introduit de dépendance à un
-  service central obligatoire au fonctionnement.
-- **Frontière de contrat.** Un agent UI qui a besoin d'une nouvelle capacité
-  **ouvre une demande de changement de contrat** à l'agent NOYAU ; il ne
-  contourne pas via du code natif ad hoc.
-- **Commits atomiques préfixés par périmètre** : `core:`, `macos:`, `win:`,
-  `linux:`, `infra:`.
+- **Moderation on by default, not bypassable.** No agent writes a code path that bypasses
+  hash matching at ingestion or denylist enforcement. **Reseeding matched content is
+  forbidden by design.**
+- **Decentralised / stateless.** No agent introduces a dependency on a central service
+  required for operation.
+- **Contract boundary.** A UI agent needing a new capability **opens a contract change
+  request** to the CORE agent; no ad hoc native workaround.
+- **Atomic Conventional Commits scoped by area**: `feat(core):`, `fix(macos):`,
+  `feat(win):`, `fix(linux):`, `ci(infra):`… (checked by the `conventional commits` CI job).
 
-## Protocole de changement de contrat (versionné)
+## Contract change protocol (versioned)
 
-1. **Demande.** L'agent UI décrit la capacité nécessaire (signature souhaitée,
-   types, sync/async) dans sa PR/issue, préfixe `contract-request:`.
-2. **Conception.** L'agent NOYAU conçoit la signature, l'implémente derrière
-   `#[uniffi::export]`, **incrémente `CONTRACT_VERSION`**, et ajoute une entrée
-   au **tableau du contrat** dans [`docs/ffi-contract.md`](docs/ffi-contract.md)
-   (le contrat vit là).
-3. **Annonce.** Le commit du noyau est préfixé `core: contract vN -> vN+1` et
-   liste les fonctions ajoutées/modifiées/supprimées.
-4. **Régénération.** L'agent INFRA régénère les 3 jeux de bindings (`just
-   gen-bindings`) ; les agents UI mettent à jour leur code contre la nouvelle
-   surface.
-5. **Compat.** Les fronts peuvent vérifier `contract_version()` au démarrage
-   pour détecter une incompatibilité binaire.
+1. **Request.** The UI agent describes the capability it needs (desired signature, types,
+   sync/async) in its PR/issue, prefixed `contract-request:`.
+2. **Design.** The CORE agent designs the signature, implements it behind
+   `#[uniffi::export]`, **increments `CONTRACT_VERSION`**, and adds an entry to the
+   **contract table** in [`docs/ffi-contract.md`](docs/ffi-contract.md) (the contract
+   lives there).
+3. **Announcement.** The core commit is `feat(core): contract vN -> vN+1` and lists the
+   functions added/changed/removed.
+4. **Regeneration.** The INFRA agent regenerates the 3 binding sets
+   (`just gen-bindings`); UI agents update their code against the new surface.
+5. **Compat.** Fronts can check `contract_version()` at startup to detect a binary
+   incompatibility.
 
-Les bindings générés ne sont **jamais commités** (gitignorés) : la surface Rust
-+ le tableau du contrat sont la seule source de vérité.
+Generated bindings are **never committed** (git-ignored): the Rust surface + the contract
+table are the only source of truth.
 
-## Ordre de travail recommandé par phase
+## Recommended work order per phase
 
-**Principe : le noyau et le contrat d'abord ; les fronts ensuite contre des
-bindings générés ; l'infra en parallèle.**
+**Principle: core and contract first; fronts next, against generated bindings; infra in
+parallel.**
 
-- **Phase 0 (de-risking async FFI)** — NOYAU étend le contrat avec une vraie
-  `async fn` + un `Stream<Event>`. INFRA câble la génération des 3 bindings dans
-  le justfile/CI. Les 3 agents UI consomment le stub et affichent l'événement.
-  *Sortie : un événement tokio apparaît dans les 3 fronts.*
-- **Phase 1 (P2P nu)** — NOYAU (Swarm libp2p, blockstore CID, identité) +
-  `champinium-cli`. INFRA : bootstrap stateless. Fronts en veille (le contrat
-  P2P n'est pas encore exposé en UI).
-- **Phase 2 (publication signée)** — NOYAU (ffmpeg→HLS, feeds signés, CRDT,
-  checkpoint modération #1) ; INFRA : format denylist + denylist par défaut.
-- **Phase 3 (MVP macOS)** — NOYAU expose le contrat catalogue+lecture ; agent
-  **macOS** construit l'UI (catalogue + AVPlayer), checkpoint #2 actif.
-- **Phase 4 (parité 3 OS + NAT)** — agents **Windows** & **Linux** en parallèle
-  contre le même contrat ; INFRA : relay + seeding par OS (launchd/service/systemd).
-- **Phases 5-6** — robustesse/modération fédérée (NOYAU+INFRA) ; packaging/
-  signature (INFRA).
+- **Phase 0 (async FFI de-risking)** — CORE extends the contract with a real `async fn` + a
+  `Stream<Event>`. INFRA wires the generation of the 3 binding sets into the justfile/CI.
+  The 3 UI agents consume the stub and display the event.
+  *Exit: a tokio event shows up in all 3 fronts.*
+- **Phase 1 (bare P2P)** — CORE (libp2p Swarm, CID blockstore, identity) +
+  `champinium-cli`. INFRA: stateless bootstrap. Fronts idle (the P2P contract is not
+  exposed in the UI yet).
+- **Phase 2 (signed publication)** — CORE (ffmpeg→HLS, signed feeds, CRDT, moderation
+  checkpoint #1); INFRA: denylist format + default denylist.
+- **Phase 3 (macOS MVP)** — CORE exposes the catalogue + playback contract; the **macOS**
+  agent builds the UI (catalogue + AVPlayer), checkpoint #2 active.
+- **Phase 4 (3-OS parity + NAT)** — **Windows** & **Linux** agents in parallel against the
+  same contract; INFRA: relay + per-OS seeding (launchd/service/systemd).
+- **Phases 5-6** — robustness / federated moderation (CORE + INFRA); packaging/signing
+  (INFRA).
