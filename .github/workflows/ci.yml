@@ -4,12 +4,44 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `ready_for_review` starts the macOS jobs when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+  # Full matrix once a week (skipped when main did not change) and on demand.
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Decides whether the macOS jobs run and on which matrix; see
+  # .github/scripts/ci-plan.sh (macOS runners are scarce, the full gate runs
+  # locally before pushing).
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      run_tests: ${{ steps.plan.outputs.run_tests }}
+      pythons: ${{ steps.plan.outputs.pythons }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          MAC_PATHS: '^(apps/macos/|bindings/|crates/champinium-core/src/(ffi|lib)\.rs$|justfile$|rust-toolchain\.toml$|Cargo\.lock$|\.github/)'
+        run: bash .github/scripts/ci-plan.sh
+
   commits:
     name: conventional commits
     runs-on: ubuntu-latest
@@ -51,7 +83,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      # Sur Windows, le test d'ingestion se désactive tout seul si ffmpeg est absent.
+      - name: Build (workspace, default features)
+        run: cargo build --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  # Separate from the matrix so it can be skipped on its own (same check name).
+  test-macos:
+    needs: plan
+    if: needs.plan.outputs.run_tests == 'true'
+    name: test (macos-latest)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # stable branch
@@ -116,6 +175,8 @@ jobs:
         run: cargo clippy -p champinium-linux --features gui -- -D warnings
 
   macos-app:
+    needs: plan
+    if: needs.plan.outputs.run_tests == 'true'
     name: macOS bindings + swift build
     runs-on: macos-latest
     steps:

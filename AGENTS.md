@@ -238,3 +238,12 @@ parallel.**
   same contract; INFRA: relay + per-OS seeding (launchd/service/systemd).
 - **Phases 5-6** — robustness / federated moderation (CORE + INFRA); packaging/signing
   (INFRA).
+
+## CI and the macOS runner budget
+
+GitHub's macOS runners are scarce (jobs can queue for hours), so the macOS jobs in
+`.github/workflows/ci.yml` are a final check, not the development loop: run the full
+local gate before pushing and push a pull request once it is ready, not every commit.
+They run on pull requests that change code, and with the full matrix on release PRs,
+weekly and on demand (`gh workflow run CI`); they are skipped on draft PRs, docs-only
+changes and pushes to `main`. Pull requests run them only when they touch the macOS surface (`apps/macos/`, the bindings, `ffi.rs`/`lib.rs`, `Cargo.lock`, the toolchain or CI); the Rust core is covered by the Linux and Windows jobs. Policy: `.github/scripts/ci-plan.sh`.

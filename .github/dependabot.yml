@@ -5,7 +5,7 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -15,7 +15,7 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -33,7 +33,7 @@ updates:
   - package-ecosystem: "nuget"
     directory: "/apps/windows/Champinium"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     commit-message:
       # Sans préfixe, dependabot titre « Bump ... » — rejeté par la garde
       # conventional commits (cz check) en CI.
