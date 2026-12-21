@@ -206,7 +206,7 @@ Ctrl-C ferme la session (`close_stream`) et purge le cache de lecture.
 
 Résultat attendu : les 5 lignes 1 à 5 cochées (obligatoires) → le critère MVP
 est validé **en GUI sur matériel réel**, dernière réserve de la Phase 3
-levée (à noter dans `CLAUDE.md` et le spec après la session). Les lignes
+levée (à noter dans `docs/status.md` et le spec après la session). Les lignes
 5bis et 6 sont des bonus qui approfondissent respectivement la persistance
 sans démon (ADR 0014) et la visibilité de la modération — utiles à rejouer,
 non requis pour clore le critère.

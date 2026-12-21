@@ -18,7 +18,7 @@ découverte** (pas d'API centrale).
 ## Architecture
 
 Un **noyau Rust unique** (`crates/champinium-core`, tokio + rust-libp2p) contient
-toute la logique et est exposé aux fronts via **UniFFI**. Voir [`CLAUDE.md`](CLAUDE.md)
+toute la logique et est exposé aux fronts via **UniFFI**. Voir [`AGENTS.md`](AGENTS.md)
 pour le détail (P2P, feeds signés, catalogue CRDT, modération, risques).
 
 ```

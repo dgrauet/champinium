@@ -1,4 +1,4 @@
-# Config swiftformat du front macOS (convention CLAUDE.md : swift-format).
+# Config swiftformat du front macOS (convention AGENTS.md : swift-format).
 # Le wrapper généré Sources/ChampiniumCore/ est exclu : il est produit par
 # UniFFI au build (gitignoré), pas écrit à la main.
 --exclude Sources/ChampiniumCore,.build,Frameworks
