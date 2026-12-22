@@ -1,11 +1,17 @@
 # Maintien automatique des dépendances : pins SHA des actions (CI005),
 # crates du workspace, et paquets NuGet du front Windows.
+#
+# Security updates only while the project is frozen: a limit of 0 stops the version
+# updates and does not affect security updates, which are enabled in the repository
+# settings. GitHub raises no alert for actions pinned by SHA, so those are bumped by
+# hand. To resume the monthly updates, remove the three open-pull-requests-limit lines.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
+    open-pull-requests-limit: 0
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -16,6 +22,7 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    open-pull-requests-limit: 0
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -34,6 +41,7 @@ updates:
     directory: "/apps/windows/Champinium"
     schedule:
       interval: "monthly"
+    open-pull-requests-limit: 0
     commit-message:
       # Sans préfixe, dependabot titre « Bump ... » — rejeté par la garde
       # conventional commits (cz check) en CI.
