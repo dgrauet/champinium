@@ -72,6 +72,19 @@ const MAX_FEED_SIZE: usize = 4 * 1024 * 1024;
 const MAX_PROVIDED_KEYS: usize = 1_000_000;
 /// Nombre max de records DHT stockés localement (feeds d'autres créateurs).
 const MAX_DHT_RECORDS: usize = 100_000;
+/// Largest Kademlia message this node accepts. libp2p-kad defaults to 16 KiB and only the
+/// receiver enforces it: a larger record was dropped on arrival while its publisher saw a
+/// success. Sized so that the DHT carries whatever a publication accepts: a feed up to the
+/// gossip limit ([`MAX_FEED_SIZE`]), hence also a denylist up to
+/// [`crate::moderation::MAX_DENYLIST_SIZE`], plus 64 KiB for the rest of the message (key,
+/// closer peers and their addresses).
+const MAX_KAD_PACKET_SIZE: usize = MAX_FEED_SIZE + 64 * 1024;
+/// Total size of the records stored on behalf of other peers. The store is in memory and only
+/// bounds the number of records and the size of each one; signing keys are free, so without
+/// this budget [`MAX_KAD_PACKET_SIZE`] would let strangers fill 100,000 x 4 MiB. The value is
+/// the ceiling that the 16 KiB packet size used to impose (about 1.6 GB): larger records do not
+/// raise the worst case.
+const MAX_DHT_STORE_BYTES: usize = MAX_DHT_RECORDS * 16 * 1024;
 
 /// Bootstraps compilés (ADR 0013). Le binaire est la confiance : liste non
 /// signée, vide tant qu'aucun bootstrap public n'existe.
@@ -242,6 +255,7 @@ impl Behaviour {
         // (voir `EventLoop::handle_inbound_kad_request`).
         let mut kad_cfg = kad::Config::new(StreamProtocol::new(KAD_PROTOCOL));
         kad_cfg.set_record_filtering(kad::StoreInserts::FilterBoth);
+        kad_cfg.set_max_packet_size(MAX_KAD_PACKET_SIZE);
         let store_cfg = kad::store::MemoryStoreConfig {
             max_provided_keys: MAX_PROVIDED_KEYS,
             max_records: MAX_DHT_RECORDS,
@@ -831,17 +845,19 @@ impl Node {
         // jusqu'à la première réponse de la DHT. Seules les listes d'un
         // éditeur encore souscrit sont appliquées (un cache orphelin ne doit
         // pas ressusciter une souscription retirée).
+        let mut cached_list_applied = false;
         {
             let mut guard = moderation
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for list in crate::moderation::load_cached_lists(blockstore.root()) {
                 match list.issuer_peer_id() {
-                    Ok(issuer) if issuers.contains(&issuer) => {
-                        if let Err(e) = guard.apply_list(&list) {
-                            tracing::warn!("denylist en cache ignorée ({issuer}): {e}");
+                    Ok(issuer) if issuers.contains(&issuer) => match guard.apply_list(&list) {
+                        Ok(_) => cached_list_applied = true,
+                        Err(e) => {
+                            tracing::warn!("denylist en cache ignorée ({issuer}): {e}")
                         }
-                    }
+                    },
                     _ => {}
                 }
             }
@@ -900,6 +916,31 @@ impl Node {
 
         let alive = Arc::new(());
 
+        let moderation_state = ModerationState {
+            cmd_tx: cmd_tx.clone(),
+            blockstore: blockstore.clone(),
+            moderation: moderation.clone(),
+            catalog: catalog.clone(),
+            catalog_events: catalog_events.clone(),
+            seed_index: seed_index.clone(),
+            seed_events: seed_events.clone(),
+            blocked_channels: blocked_channels.clone(),
+            denylist_issuers: denylist_issuers.clone(),
+            moderation_events: moderation_events.clone(),
+        };
+        // A cached list purges like a list that has just arrived: the previous run may have
+        // stopped between the ban and its purge, and a list already known is `Stale` when it is
+        // fetched again, so nothing else would purge it. Done before the node is returned (hence
+        // before any `listen`) and before the seed loop starts, so the banned stock is never
+        // served. A failure must not prevent the node from starting.
+        if cached_list_applied {
+            match purge_after_denylist_inner(&moderation_state).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("startup: {n} blocks purged by the cached denylists"),
+                Err(e) => tracing::warn!("startup purge failed: {e}"),
+            }
+        }
+
         // Suivi actif périodique des channels souscrits (spec channels §2) : ne
         // tient qu'un `Weak<()>` — dès que la dernière poignée `Node` tombe,
         // `alive_weak.upgrade()` échoue et la boucle s'arrête, libérant son
@@ -910,18 +951,7 @@ impl Node {
         // [`FOLLOW_INTERVAL`] pour la course que ça évite.
         tokio::spawn(follow_loop(
             Arc::downgrade(&alive),
-            ModerationState {
-                cmd_tx: cmd_tx.clone(),
-                blockstore: blockstore.clone(),
-                moderation: moderation.clone(),
-                catalog: catalog.clone(),
-                catalog_events: catalog_events.clone(),
-                seed_index: seed_index.clone(),
-                seed_events: seed_events.clone(),
-                blocked_channels: blocked_channels.clone(),
-                denylist_issuers: denylist_issuers.clone(),
-                moderation_events: moderation_events.clone(),
-            },
+            moderation_state,
             subscriptions.clone(),
             follow_interval,
         ));
@@ -3388,20 +3418,38 @@ async fn purge_blocked_issuer_inner(
 /// pour que le chemin réseau (`fetch_denylist_inner`, exécuté depuis
 /// `follow_loop`, qui ne peut pas détenir un `Node`) applique exactement la
 /// même purge que le chemin manuel. Renvoie le nombre de blocs supprimés.
+///
+/// Banned issuers are looked up in the catalogue **and** in the seed index. The catalogue is
+/// rebuilt from the network, so after a restart the persisted index is the only record of who
+/// published the retained blocks.
 async fn purge_after_denylist_inner(state: &ModerationState) -> CoreResult<usize> {
     let mut purged = 0usize;
-    let blocked_entries: Vec<CatalogEntry> = state
+    let mut candidates: HashMap<PeerId, Vec<Cid>> = state
         .catalog
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entries()
         .into_iter()
-        .filter(|e| is_key_blocked_inner(&state.moderation, &state.blocked_channels, &e.issuer))
+        .map(|e| (e.issuer, e.cids))
         .collect();
-    for entry in &blocked_entries {
-        purged += purge_blocked_issuer_inner(state, entry.issuer, &entry.cids).await;
+    let in_catalog: HashSet<PeerId> = candidates.keys().copied().collect();
+    let seeded: Vec<PeerId> = state
+        .seed_index
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .issuers()
+        .filter_map(|issuer| issuer.parse().ok())
+        .collect();
+    for issuer in seeded {
+        candidates.entry(issuer).or_default();
     }
-    if !blocked_entries.is_empty() {
+    candidates.retain(|issuer, _| {
+        is_key_blocked_inner(&state.moderation, &state.blocked_channels, issuer)
+    });
+    for (issuer, cids) in &candidates {
+        purged += purge_blocked_issuer_inner(state, *issuer, cids).await;
+    }
+    if candidates.keys().any(|issuer| in_catalog.contains(issuer)) {
         let _ = state.catalog_events.send(());
     }
 
@@ -4694,6 +4742,17 @@ fn should_store_denylist_record(incoming: &Denylist, stored: Option<&Denylist>) 
     }
 }
 
+/// True if storing `record` keeps the store within `budget` bytes. The version it replaces, if
+/// any, does not count.
+fn fits_dht_budget(store: &MemoryStore, record: &kad::Record, budget: usize) -> bool {
+    let others: usize = store
+        .records()
+        .filter(|r| r.key != record.key)
+        .map(|r| r.value.len())
+        .sum();
+    others.saturating_add(record.value.len()) <= budget
+}
+
 /// Valide un record DHT entrant avant stockage : la clé doit être une clé de
 /// feed, la valeur un feed signé dont l'émetteur correspond au `<peerid>` de la
 /// clé. Les records applicatifs sont **deux** : les feeds (ici) et les
@@ -5055,6 +5114,19 @@ impl EventLoop {
             .report_message_validation_result(message_id, propagation_source, acceptance);
     }
 
+    /// Stores a record received from a peer, already validated by the caller, within
+    /// [`MAX_DHT_STORE_BYTES`].
+    fn store_inbound_record(&mut self, record: kad::Record) {
+        let store = self.swarm.behaviour_mut().kademlia.store_mut();
+        if !fits_dht_budget(store, &record, MAX_DHT_STORE_BYTES) {
+            tracing::debug!("DHT record refused: store budget reached");
+            return;
+        }
+        if let Err(e) = store.put(record) {
+            tracing::debug!("record DHT refusé par le store: {e}");
+        }
+    }
+
     /// Stores DHT entrants (mode `StoreInserts::FilterBoth` : rien n'est stocké
     /// automatiquement). Seul un record applicatif **valide** est stocké — feed
     /// signé cohérent avec la clé `/champinium/feed/<peerid>`, ou denylist
@@ -5085,17 +5157,12 @@ impl EventLoop {
                         .get(&key)
                         .and_then(|r| parse_valid_denylist_record(&r));
                     if should_store_denylist_record(&incoming, stored.as_ref()) {
-                        if let Err(e) = self.swarm.behaviour_mut().kademlia.store_mut().put(record)
-                        {
-                            tracing::debug!("record DHT refusé par le store: {e}");
-                        }
+                        self.store_inbound_record(record);
                     } else {
                         tracing::debug!("record de denylist rétrogradé ignoré");
                     }
                 } else if is_valid_feed_record(&record) {
-                    if let Err(e) = self.swarm.behaviour_mut().kademlia.store_mut().put(record) {
-                        tracing::debug!("record DHT refusé par le store: {e}");
-                    }
+                    self.store_inbound_record(record);
                 } else {
                     tracing::debug!("record DHT invalide ignoré");
                 }
@@ -5303,6 +5370,21 @@ mod tests {
     use super::*;
     use crate::blockstore::Blockstore;
     use crate::content::cid_for;
+
+    /// The byte budget bounds the whole store, and replacing a record only counts its new size:
+    /// a full store must still accept the next version of a list it already holds.
+    #[test]
+    fn dht_budget_counts_the_other_records_only() {
+        let mut store = MemoryStore::new(PeerId::random());
+        let record = |key: &[u8], len: usize| kad::Record::new(key.to_vec(), vec![0u8; len]);
+        store.put(record(b"a", 60)).unwrap();
+        store.put(record(b"b", 30)).unwrap();
+
+        assert!(fits_dht_budget(&store, &record(b"c", 10), 100));
+        assert!(!fits_dht_budget(&store, &record(b"c", 11), 100));
+        assert!(fits_dht_budget(&store, &record(b"a", 70), 100));
+        assert!(!fits_dht_budget(&store, &record(b"a", 71), 100));
+    }
 
     /// La DHT Champinium ne doit PAS parler `/ipfs/kad/1.0.0` (le protocole par
     /// défaut de libp2p-kad) : rejoindre la DHT IPFS publique par accident

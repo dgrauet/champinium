@@ -56,3 +56,40 @@ async fn feed_is_discoverable_via_dht_without_gossip() {
     // fetch_feed a aussi alimenté le catalogue local de B.
     assert!(node_b.catalog_cids().contains(&c1));
 }
+
+/// Same limit as denylists: a feed that gossip accepts (4 MiB) must also be found in the DHT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_feed_is_discoverable_via_dht() {
+    let dir = tempfile::tempdir().unwrap();
+    let node_a = node(dir.path(), "a").await;
+    let addr_a = node_a
+        .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .await
+        .unwrap();
+    let cids: Vec<_> = (0..25_000)
+        .map(|i| cid_for(format!("large feed item {i}").as_bytes()))
+        .collect();
+    node_a.publish_feed(&cids).await.unwrap();
+
+    let node_b = node(dir.path(), "b").await;
+    node_b
+        .add_address(node_a.peer_id(), addr_a.clone())
+        .await
+        .unwrap();
+    node_b.dial(addr_a).await.unwrap();
+
+    let feed = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(Some(feed)) = node_b.fetch_feed(node_a.peer_id()).await {
+                return feed;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    })
+    .await
+    .expect("a large feed must be found in the DHT");
+
+    let size = feed.to_json().unwrap().len();
+    assert!(size > 3 * 1024 * 1024, "setup: {size}");
+    assert_eq!(feed.cids().unwrap().len(), cids.len());
+}

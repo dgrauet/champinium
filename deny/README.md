@@ -57,6 +57,8 @@ sans nouvelle release.
 - Bornes anti-abus : taille JSON ≤ 1 Mio (`MAX_DENYLIST_SIZE`), `entries` +
   `key_entries` cumulés ≤ 65 536 (`MAX_DENYLIST_ENTRIES`) — vérifiées avant
   tout parsing/prise en compte, y compris à l'entrée du record DHT.
+- In practice the size limit comes first: 1 MiB holds about 16,600 CIDs. The DHT carries lists up
+  to that size.
 
 > Une denylist par clé bloque un émetteur nommément désigné (identité vérifiée
 > par sa clé). Elle ne fabrique **pas** de liste de CIDs bloqués dérivée des
@@ -74,9 +76,9 @@ sans nouvelle release.
   rattrapage au **démarrage** du nœud.
 - **Cache hors ligne** : chaque liste récupérée est mise en cache sur disque
   (`.denylists/<peerid>.json`), rechargé **avant tout réseau** à l'ouverture
-  du nœud — la protection tient même sans connectivité. Le cache appliqué au
-  démarrage n'exécute pas de purge (les checkpoints lisent les vues agrégées
-  du moteur, déjà à jour).
+  du nœud — la protection tient même sans connectivité.
+- **Startup purge**: cached lists applied at startup purge like a list that has just arrived
+  (banned keys through the seed index, then listed CIDs), before the node listens.
 - **Republication** : `Node::republish_known_feeds` (démon `champinium-seed`)
   republie aussi les listes en cache — une liste tierce dont l'éditeur est
   hors ligne ne s'éteint pas au TTL du `MemoryStore` Kademlia tant qu'un

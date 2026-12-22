@@ -25,7 +25,11 @@
 
 use champinium_core::content::cid_for;
 use champinium_core::identity::load_or_generate;
-use champinium_core::{Blockstore, CoreError, Denylist, Feed, Moderation, Node};
+use champinium_core::moderation::save_cached_list;
+use champinium_core::seeding::{load_seed_index, save_seed_index};
+use champinium_core::{
+    Blockstore, Cid, CoreError, Denylist, Feed, Moderation, Node, SeedIndex, SeededPublication,
+};
 use libp2p::identity::Keypair;
 use libp2p::PeerId;
 use std::time::Duration;
@@ -630,4 +634,110 @@ async fn blocked_channels_persist_across_restart() {
 
     node.unblock_channel(target).unwrap();
     assert!(node.blocked_channels().is_empty());
+}
+
+/// What a node keeps on disk between two runs: one retained publication per issuer, each with
+/// its own manifest and segment, plus one segment they share. The banned issuer's publication
+/// is pinned.
+struct RetainedStock {
+    banned: PeerId,
+    banned_only: Vec<Cid>,
+    kept: Vec<Cid>,
+}
+
+fn write_retained_stock(root: &std::path::Path) -> RetainedStock {
+    let bs = Blockstore::open(root).unwrap();
+    let banned = Keypair::generate_ed25519().public().to_peer_id();
+    let healthy = Keypair::generate_ed25519().public().to_peer_id();
+    let shared = bs.put(b"segment shared by both issuers").unwrap();
+    let mut index = SeedIndex::default();
+    let mut own = Vec::new();
+    for issuer in [banned, healthy] {
+        let manifest = bs.put(format!("manifest of {issuer}").as_bytes()).unwrap();
+        let segment = bs.put(format!("segment of {issuer}").as_bytes()).unwrap();
+        index.insert(
+            issuer.to_string(),
+            SeededPublication {
+                manifest_cid: manifest.to_string(),
+                segment_cids: vec![segment.to_string(), shared.to_string()],
+                total_bytes: 100,
+                order: 0,
+            },
+        );
+        own.push(vec![manifest, segment]);
+    }
+    index.pin(&own[0][0].to_string());
+    save_seed_index(&bs, &index).unwrap();
+    let mut kept = own.pop().unwrap();
+    kept.push(shared);
+    RetainedStock {
+        banned,
+        banned_only: own.pop().unwrap(),
+        kept,
+    }
+}
+
+fn assert_only_banned_stock_is_gone(node: &Node, stock: &RetainedStock) {
+    for cid in &stock.banned_only {
+        assert!(!node.blockstore().has(cid), "banned issuer's block kept");
+    }
+    for cid in &stock.kept {
+        assert!(node.blockstore().has(cid), "healthy issuer's block lost");
+    }
+    assert_eq!(node.storage_stats().0, 100, "one publication left in use");
+    let on_disk = load_seed_index(node.blockstore());
+    assert!(
+        on_disk
+            .publications_of(&stock.banned.to_string())
+            .is_empty(),
+        "the purge must be persisted"
+    );
+}
+
+/// The catalogue is rebuilt from the network, so it is empty after a restart: the seed index
+/// is then the only local attribution of the retained blocks to the banned key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_ban_after_restart_purges_stock_known_only_to_the_seed_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let stock = write_retained_stock(&dir.path().join("b"));
+    let node = node(dir.path(), "b").await;
+    assert!(node.catalog_entries().is_empty(), "setup: empty catalogue");
+    assert_eq!(node.storage_stats().0, 200, "setup: both issuers retained");
+
+    let editor = Keypair::generate_ed25519();
+    let list = Denylist::build_signed("test", UPDATED, &editor, 1, &[], &[stock.banned]).unwrap();
+    let purged = node.subscribe_denylist(&list).await.unwrap();
+
+    assert_only_banned_stock_is_gone(&node, &stock);
+    assert_eq!(purged, stock.banned_only.len());
+}
+
+/// A list applied from the disk cache purges too, before the node can listen: a node that
+/// stopped between a ban and its purge must not serve the banned stock on its next run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_denylist_purges_banned_stock_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("b");
+    let stock = write_retained_stock(&root);
+    let listed = Blockstore::open(&root)
+        .unwrap()
+        .put(b"block listed by CID")
+        .unwrap();
+    let editor = Keypair::generate_ed25519();
+    let list =
+        Denylist::build_signed("test", UPDATED, &editor, 1, &[listed], &[stock.banned]).unwrap();
+    save_cached_list(&root, &list).unwrap();
+
+    // Control: the cached list of an editor this node does not follow has no effect.
+    let unfollowed = node(dir.path(), "b").await;
+    assert_eq!(unfollowed.storage_stats().0, 200);
+    assert!(unfollowed.blockstore().has(&listed));
+    drop(unfollowed);
+
+    let editors = serde_json::to_string(&[editor.public().to_peer_id().to_string()]).unwrap();
+    std::fs::write(root.join(".denylist_issuers"), editors).unwrap();
+    let node = node(dir.path(), "b").await;
+
+    assert_only_banned_stock_is_gone(&node, &stock);
+    assert!(!node.blockstore().has(&listed), "listed CID kept");
 }

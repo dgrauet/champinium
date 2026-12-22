@@ -1,5 +1,7 @@
 //! Listes de modération distribuées (spec 2026-09-06, ADR 0011).
+use champinium_core::content::cid_for;
 use champinium_core::identity::load_or_generate;
+use champinium_core::moderation::MAX_DENYLIST_SIZE;
 use champinium_core::{Blockstore, Denylist, Feed, Moderation, Node};
 use libp2p::identity::Keypair;
 use libp2p::PeerId;
@@ -154,4 +156,39 @@ async fn unsubscribe_removes_cache_and_entries() {
     b.unsubscribe_denylist_issuer(editor_id).await.unwrap();
     assert!(!b.is_key_blocked(&banned));
     assert!(b.denylist_source(&editor_id).is_none());
+}
+
+/// Any list `publish_denylist` accepts must reach the followers. 16,000 CIDs is just under
+/// `MAX_DENYLIST_SIZE` (1 MiB), far above the 16 KiB default packet size of libp2p-kad.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denylist_close_to_the_size_limit_reaches_follower() {
+    let dir = tempfile::tempdir().unwrap();
+    let editor = Keypair::generate_ed25519();
+    let editor_id = editor.public().to_peer_id();
+    let cids: Vec<_> = (0..16_000)
+        .map(|i| cid_for(format!("banned {i}").as_bytes()))
+        .collect();
+    let list =
+        Denylist::build_signed("large", "2026-12-22T00:00:00Z", &editor, 1, &cids, &[]).unwrap();
+    let size = serde_json::to_vec(&list).unwrap().len();
+    assert!(
+        size <= MAX_DENYLIST_SIZE && size > MAX_DENYLIST_SIZE * 9 / 10,
+        "setup: {size}"
+    );
+
+    let a = node(dir.path(), "a").await;
+    let addr_a = a
+        .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .await
+        .unwrap();
+    a.publish_denylist(&list).await.unwrap();
+    let b = node(dir.path(), "b").await;
+    b.add_address(a.peer_id(), addr_a.clone()).await.unwrap();
+    b.dial(addr_a).await.unwrap();
+    b.subscribe_denylist_issuer(editor_id).unwrap();
+
+    poll_until(Duration::from_secs(60), || {
+        b.denylist_source(&editor_id).map(|s| s.entry_count) == Some(cids.len())
+    })
+    .await;
 }

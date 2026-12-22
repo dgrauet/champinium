@@ -78,6 +78,12 @@ impl SeedIndex {
             .unwrap_or(&[])
     }
 
+    /// Issuers with at least one retained publication (`PeerId` strings, the same keys as
+    /// [`SeedIndex::insert`]).
+    pub fn issuers(&self) -> impl Iterator<Item = &str> {
+        self.publications.keys().map(String::as_str)
+    }
+
     /// Indique si ce CID de manifeste est déjà retenu (tous émetteurs confondus).
     pub fn contains_manifest(&self, manifest_cid: &str) -> bool {
         self.publications

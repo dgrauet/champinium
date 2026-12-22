@@ -548,13 +548,17 @@ vu sur le réseau. D'où le choix **réputationnel primaire** : bannir un
   (`Node::publish_denylist`), filtrée à l'entrée (taille ≤ `MAX_DENYLIST_SIZE`
   = 1 Mio, signature, émetteur = clé). Bornes : `entries` + `key_entries`
   cumulés ≤ `MAX_DENYLIST_ENTRIES` = 65 536.
+- **DHT record size**: `MAX_KAD_PACKET_SIZE` (4 MiB + 64 KiB) lets the DHT carry any feed that
+  gossip accepts and any list within the bounds above. `MAX_DHT_STORE_BYTES` (about 1.6 GB) bounds
+  the total stored in memory for other peers.
 - **Souscription par éditeur** (`subscribe_denylist_issuer`, persistance
   `.denylist_issuers`) : fetch immédiat, suivi **périodique**
   (`FOLLOW_INTERVAL`, même boucle que les abonnements de channel), rattrapage
   au **démarrage**. **Cache hors ligne** : chaque liste récupérée est mise en
   cache (`.denylists/<peerid>.json`), rechargé **avant tout réseau** à
-  l'ouverture du nœud — le cache appliqué au démarrage n'exécute pas de purge
-  (les checkpoints lisent les vues agrégées, déjà à jour).
+  l'ouverture du nœud.
+- **Startup purge**: cached lists applied at startup purge like a list that has just arrived,
+  before the node listens.
 - **Republication** : `Node::republish_known_feeds`, appelée par la boucle de
   maintenance du nœud (`maintenance_loop`, §6 « Persistance active »,
   [ADR 0014](adr/0014-long-tail-persistence.md)) republie aussi les listes
@@ -605,6 +609,9 @@ Enforcement d'une clé bannie, aux mêmes points que par CID :
   immédiatement toute entrée de catalogue **déjà présente** dont l'émetteur est
   désormais banni (pas seulement les clés de *cette* liste — une clé a pu être
   bannie avant que son feed n'arrive) ;
+- **attribution after a restart**: the catalogue is rebuilt from the network and starts empty, so
+  the purge also visits the issuers of the persisted seed index. A block known to neither is
+  attributed to nobody and stays until its CID is listed;
 - **abonnement refusé** : `subscribe_channel` sur une clé bannie échoue en
   `Moderated` (refus délibéré, pas erreur de saisie) — sinon un abonné
   exempterait l'émetteur de la borne du catalogue tout en le rejetant par
