@@ -74,9 +74,9 @@ sans nouvelle release.
   rattrapage au **démarrage** du nœud.
 - **Cache hors ligne** : chaque liste récupérée est mise en cache sur disque
   (`.denylists/<peerid>.json`), rechargé **avant tout réseau** à l'ouverture
-  du nœud — la protection tient même sans connectivité. Le cache appliqué au
-  démarrage n'exécute pas de purge (les checkpoints lisent les vues agrégées
-  du moteur, déjà à jour).
+  du nœud — la protection tient même sans connectivité.
+- **Startup purge**: cached lists applied at startup purge like a list that has just arrived
+  (banned keys through the seed index, then listed CIDs), before the node listens.
 - **Republication** : `Node::republish_known_feeds` (démon `champinium-seed`)
   republie aussi les listes en cache — une liste tierce dont l'éditeur est
   hors ligne ne s'éteint pas au TTL du `MemoryStore` Kademlia tant qu'un

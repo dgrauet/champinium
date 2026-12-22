@@ -831,17 +831,19 @@ impl Node {
         // jusqu'à la première réponse de la DHT. Seules les listes d'un
         // éditeur encore souscrit sont appliquées (un cache orphelin ne doit
         // pas ressusciter une souscription retirée).
+        let mut cached_list_applied = false;
         {
             let mut guard = moderation
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for list in crate::moderation::load_cached_lists(blockstore.root()) {
                 match list.issuer_peer_id() {
-                    Ok(issuer) if issuers.contains(&issuer) => {
-                        if let Err(e) = guard.apply_list(&list) {
-                            tracing::warn!("denylist en cache ignorée ({issuer}): {e}");
+                    Ok(issuer) if issuers.contains(&issuer) => match guard.apply_list(&list) {
+                        Ok(_) => cached_list_applied = true,
+                        Err(e) => {
+                            tracing::warn!("denylist en cache ignorée ({issuer}): {e}")
                         }
-                    }
+                    },
                     _ => {}
                 }
             }
@@ -900,6 +902,31 @@ impl Node {
 
         let alive = Arc::new(());
 
+        let moderation_state = ModerationState {
+            cmd_tx: cmd_tx.clone(),
+            blockstore: blockstore.clone(),
+            moderation: moderation.clone(),
+            catalog: catalog.clone(),
+            catalog_events: catalog_events.clone(),
+            seed_index: seed_index.clone(),
+            seed_events: seed_events.clone(),
+            blocked_channels: blocked_channels.clone(),
+            denylist_issuers: denylist_issuers.clone(),
+            moderation_events: moderation_events.clone(),
+        };
+        // A cached list purges like a list that has just arrived: the previous run may have
+        // stopped between the ban and its purge, and a list already known is `Stale` when it is
+        // fetched again, so nothing else would purge it. Done before the node is returned (hence
+        // before any `listen`) and before the seed loop starts, so the banned stock is never
+        // served. A failure must not prevent the node from starting.
+        if cached_list_applied {
+            match purge_after_denylist_inner(&moderation_state).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("startup: {n} blocks purged by the cached denylists"),
+                Err(e) => tracing::warn!("startup purge failed: {e}"),
+            }
+        }
+
         // Suivi actif périodique des channels souscrits (spec channels §2) : ne
         // tient qu'un `Weak<()>` — dès que la dernière poignée `Node` tombe,
         // `alive_weak.upgrade()` échoue et la boucle s'arrête, libérant son
@@ -910,18 +937,7 @@ impl Node {
         // [`FOLLOW_INTERVAL`] pour la course que ça évite.
         tokio::spawn(follow_loop(
             Arc::downgrade(&alive),
-            ModerationState {
-                cmd_tx: cmd_tx.clone(),
-                blockstore: blockstore.clone(),
-                moderation: moderation.clone(),
-                catalog: catalog.clone(),
-                catalog_events: catalog_events.clone(),
-                seed_index: seed_index.clone(),
-                seed_events: seed_events.clone(),
-                blocked_channels: blocked_channels.clone(),
-                denylist_issuers: denylist_issuers.clone(),
-                moderation_events: moderation_events.clone(),
-            },
+            moderation_state,
             subscriptions.clone(),
             follow_interval,
         ));
@@ -3388,20 +3404,38 @@ async fn purge_blocked_issuer_inner(
 /// pour que le chemin réseau (`fetch_denylist_inner`, exécuté depuis
 /// `follow_loop`, qui ne peut pas détenir un `Node`) applique exactement la
 /// même purge que le chemin manuel. Renvoie le nombre de blocs supprimés.
+///
+/// Banned issuers are looked up in the catalogue **and** in the seed index. The catalogue is
+/// rebuilt from the network, so after a restart the persisted index is the only record of who
+/// published the retained blocks.
 async fn purge_after_denylist_inner(state: &ModerationState) -> CoreResult<usize> {
     let mut purged = 0usize;
-    let blocked_entries: Vec<CatalogEntry> = state
+    let mut candidates: HashMap<PeerId, Vec<Cid>> = state
         .catalog
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entries()
         .into_iter()
-        .filter(|e| is_key_blocked_inner(&state.moderation, &state.blocked_channels, &e.issuer))
+        .map(|e| (e.issuer, e.cids))
         .collect();
-    for entry in &blocked_entries {
-        purged += purge_blocked_issuer_inner(state, entry.issuer, &entry.cids).await;
+    let in_catalog: HashSet<PeerId> = candidates.keys().copied().collect();
+    let seeded: Vec<PeerId> = state
+        .seed_index
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .issuers()
+        .filter_map(|issuer| issuer.parse().ok())
+        .collect();
+    for issuer in seeded {
+        candidates.entry(issuer).or_default();
     }
-    if !blocked_entries.is_empty() {
+    candidates.retain(|issuer, _| {
+        is_key_blocked_inner(&state.moderation, &state.blocked_channels, issuer)
+    });
+    for (issuer, cids) in &candidates {
+        purged += purge_blocked_issuer_inner(state, *issuer, cids).await;
+    }
+    if candidates.keys().any(|issuer| in_catalog.contains(issuer)) {
         let _ = state.catalog_events.send(());
     }
 
