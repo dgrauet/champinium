@@ -35,6 +35,10 @@ pub enum CoreError {
     #[error("contenu refusé par la modération: {0}")]
     Moderated(String),
 
+    /// This node already published, but its last feed (`seq`) is not known here.
+    #[error("the last feed of this node (seq {seq}) is not known here")]
+    OwnFeedUnknown { seq: u64 },
+
     #[error("le noyau s'est arrêté")]
     Shutdown,
 }
