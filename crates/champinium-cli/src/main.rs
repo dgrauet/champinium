@@ -8,12 +8,15 @@
 //!   # nœud B : récupère le bloc via la DHT depuis A
 //!   champinium-cli --data-dir /tmp/b get <CID> --peer /ip4/127.0.0.1/tcp/4001/p2p/<peerA> --out ./out.bin
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use champinium_core::feed::FeedEntry;
 use champinium_core::identity::{load_or_generate, peer_id};
 use champinium_core::p2p::split_peer_id;
-use champinium_core::{channel_link, Cid, Denylist, Node, PeerId};
+use champinium_core::{channel_link, Cid, CoreError, Denylist, Node, PeerId};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -34,6 +37,8 @@ enum Cmd {
     /// en ligne. Le feed rediffusé réutilise les métadonnées déjà déclarées
     /// (titre/tags/provenance) pour chaque CID connu ; seuls les CIDs jamais
     /// déclarés apparaissent en « non déclaré ».
+    /// If the last feed of this node cannot be found, the blocks are served but no feed is
+    /// published.
     Serve {
         #[arg(long, default_value = "/ip4/0.0.0.0/tcp/0")]
         listen: String,
@@ -45,10 +50,15 @@ enum Cmd {
     /// pour le servir. Le feed rediffusé réutilise les métadonnées déjà
     /// déclarées (titre/tags/provenance) pour chaque CID connu ; seuls les
     /// CIDs jamais déclarés apparaissent en « non déclaré ».
+    /// If the last feed of this node cannot be found, nothing is added nor signed.
     Add {
         path: PathBuf,
         #[arg(long, default_value = "/ip4/0.0.0.0/tcp/0")]
         listen: String,
+        /// Publish even if the last feed of this node cannot be found: everything it declared
+        /// earlier becomes "undeclared".
+        #[arg(long)]
+        allow_unknown_feed: bool,
     },
     /// Récupère un bloc par CID depuis un pair.
     Get {
@@ -115,6 +125,10 @@ enum Cmd {
         /// Outil ou modèle utilisé (répétable, ≤ 8 ; normalisé, cherchable).
         #[arg(long = "tool")]
         tools: Vec<String>,
+        /// Publish even if the last feed of this node cannot be found: its earlier declarations
+        /// are lost.
+        #[arg(long)]
+        allow_unknown_feed: bool,
     },
     /// Recherche locale (titres/tags du catalogue reconstruit en écoutant).
     Search {
@@ -300,24 +314,35 @@ async fn main() -> Result<()> {
             connect_bootstraps(&node, &bootstrap).await?;
             let dialed = node.bootstrap().await?;
             println!("bootstrap : {dialed} dial(s) lancé(s)");
-            // Annonce un feed du contenu déjà détenu, rediffusé périodiquement,
-            // en réutilisant les métadonnées déjà déclarées pour chaque CID
-            // connu (jamais d'écrasement d'une déclaration existante).
+            // Announces a feed of the content already held, broadcast again periodically. Without
+            // this node's last feed there is no way to tell what was declared: serve the blocks,
+            // but leave the published feed alone.
             let all = node.blockstore().list()?;
             if !all.is_empty() {
-                let entries = own_entries_for(&node, &all).await;
-                node.publish_feed_with(&entries).await?;
-                spawn_feed_republisher_with(node.clone(), entries);
+                match known_own_entries(&node, OWN_FEED_WAIT, false).await {
+                    Ok(known) => {
+                        let entries = entries_for(&known, &all);
+                        node.publish_feed_with(&entries).await?;
+                        spawn_feed_republisher_with(node.clone(), entries);
+                    }
+                    Err(e) => eprintln!("feed not published, blocks still served: {e:#}"),
+                }
             }
             print_identity(&node, &addr);
             println!("nœud en ligne — Ctrl-C pour arrêter.");
             tokio::signal::ctrl_c().await?;
         }
-        Cmd::Add { path, listen } => {
+        Cmd::Add {
+            path,
+            listen,
+            allow_unknown_feed,
+        } => {
             let node = build_node(&cli.data_dir).await?;
             let addr = node
                 .listen(listen.parse().context("multiaddr d'écoute invalide")?)
                 .await?;
+            // Before storing anything: a refusal must leave the node as it was.
+            let known = known_own_entries(&node, OWN_FEED_WAIT, allow_unknown_feed).await?;
             let bytes = tokio::fs::read(&path)
                 .await
                 .with_context(|| format!("lecture de {}", path.display()))?;
@@ -328,7 +353,7 @@ async fn main() -> Result<()> {
             // réutilisant les métadonnées déjà déclarées pour chaque CID connu
             // (jamais d'écrasement d'une déclaration existante).
             let all = node.blockstore().list()?;
-            let entries = own_entries_for(&node, &all).await;
+            let entries = entries_for(&known, &all);
             node.publish_feed_with(&entries).await?;
             spawn_feed_republisher_with(node.clone(), entries);
             print_identity(&node, &addr);
@@ -443,6 +468,7 @@ async fn main() -> Result<()> {
             tags,
             provenance,
             tools,
+            allow_unknown_feed,
         } => {
             if tools.len() > champinium_core::feed::MAX_TOOLS_PER_ENTRY {
                 anyhow::bail!(
@@ -454,9 +480,12 @@ async fn main() -> Result<()> {
             let addr = node
                 .listen(listen.parse().context("multiaddr d'écoute invalide")?)
                 .await?;
+            // The feed is replaced as a whole: keep what this node already declared, otherwise the
+            // next `add` would find these contents undeclared.
+            let known = known_own_entries(&node, OWN_FEED_WAIT, allow_unknown_feed).await?;
             let manifest_cid = node.ingest_file(&path).await?;
             println!("Manifeste HLS: {manifest_cid}");
-            let entry = champinium_core::feed::FeedEntry {
+            let entry = FeedEntry {
                 cid: manifest_cid.to_string(),
                 title,
                 tags,
@@ -465,8 +494,9 @@ async fn main() -> Result<()> {
                     tools,
                 },
             };
-            node.publish_feed_with(std::slice::from_ref(&entry)).await?;
-            spawn_feed_republisher_with(node.clone(), vec![entry]);
+            let entries = with_entry(known, entry);
+            node.publish_feed_with(&entries).await?;
+            spawn_feed_republisher_with(node.clone(), entries);
             print_identity(&node, &addr);
             println!("média ingéré + feed annoncé — ce nœud le sert. Ctrl-C pour arrêter.");
             tokio::signal::ctrl_c().await?;
@@ -862,49 +892,82 @@ async fn open_stream_with_retry(
     }
 }
 
-/// Construit les entrées de feed pour `cids` en réutilisant les métadonnées
-/// (titre/tags/provenance) déjà déclarées par ce nœud pour chaque CID connu.
-/// Un CID jamais déclaré retombe sur `FeedEntry::undeclared` — jamais
-/// l'inverse : une déclaration existante n'est jamais écrasée par `serve`/
-/// `add` (voir revue finale, point Important 1).
-async fn own_entries_for(node: &Node, cids: &[Cid]) -> Vec<champinium_core::feed::FeedEntry> {
-    let self_id = node.peer_id();
-    let mut own = node
-        .catalog_entries()
-        .into_iter()
-        .find(|e| e.issuer == self_id);
-    if own.is_none() {
-        // Après un redémarrage, le catalogue local peut ne pas encore
-        // connaître le propre feed du nœud (il ne vit que dans la DHT tant
-        // qu'aucun feed n'a été republié) : une tentative de récupération.
-        // `fetch_feed` alimente le catalogue lui-même quand il trouve un feed.
-        if let Ok(Some(_)) = node.fetch_feed(self_id).await {
-            own = node
-                .catalog_entries()
-                .into_iter()
-                .find(|e| e.issuer == self_id);
+/// How long `serve`, `add` and `ingest` look for this node's own last feed on the network when
+/// it is not on disk.
+const OWN_FEED_WAIT: Duration = Duration::from_secs(10);
+
+/// Entries of the last feed signed by this node, empty if it never published.
+///
+/// The core keeps that feed on disk. When it is missing (data directory created before it was
+/// saved, damaged file), it is looked up on the network for `wait`, then this fails: going on
+/// would sign "undeclared" over provenance that was already declared. `allow_unknown` is the
+/// explicit way out when no peer has the feed any more. Content blocked since is left out.
+async fn known_own_entries(
+    node: &Node,
+    wait: Duration,
+    allow_unknown: bool,
+) -> Result<Vec<FeedEntry>> {
+    let me = node.peer_id();
+    let mut feed = node.own_feed();
+    if matches!(feed, Err(CoreError::OwnFeedUnknown { .. })) {
+        eprintln!("last feed of this node not found on disk, looking for it on the network...");
+        node.bootstrap().await?;
+        let start = std::time::Instant::now();
+        loop {
+            if let Err(e) = node.fetch_feed(me).await {
+                tracing::debug!("own feed lookup: {e}");
+            }
+            feed = node.own_feed();
+            if feed.is_ok() || start.elapsed() >= wait {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
     }
-    let by_cid: std::collections::HashMap<String, &champinium_core::catalog::CatalogItem> = own
-        .as_ref()
-        .map(|e| e.items.iter().map(|i| (i.cid.to_string(), i)).collect())
-        .unwrap_or_default();
+    let entries = match feed {
+        Ok(feed) => feed.map(|f| f.entries).unwrap_or_default(),
+        Err(CoreError::OwnFeedUnknown { seq }) if allow_unknown => {
+            eprintln!("last feed (seq {seq}) not found, its declarations are lost");
+            Vec::new()
+        }
+        Err(e @ CoreError::OwnFeedUnknown { .. }) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "refusing to publish: what this node already declared (provenance, titles, \
+                     tags) would be overwritten. Recover its feed from a peer that has it with \
+                     `fetch-feed --issuer {me} --peer <multiaddr>`, or pass \
+                     --allow-unknown-feed to `add` or `ingest` to start over without it"
+                )
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(entries
+        .into_iter()
+        .filter(|e| e.cid.parse().is_ok_and(|cid| !node.is_blocked(&cid)))
+        .collect())
+}
+
+/// Feed entries for `cids`, reusing what this node already declared (title, tags, provenance)
+/// for each of them. Only a CID absent from `known` becomes "undeclared".
+fn entries_for(known: &[FeedEntry], cids: &[Cid]) -> Vec<FeedEntry> {
+    let by_cid: HashMap<&str, &FeedEntry> = known.iter().map(|e| (e.cid.as_str(), e)).collect();
     cids.iter()
         .map(|cid| {
             let key = cid.to_string();
-            match by_cid.get(&key) {
-                Some(item) => champinium_core::feed::FeedEntry {
-                    cid: key,
-                    title: item.title.clone(),
-                    tags: item.tags.clone(),
-                    provenance: item.provenance.clone(),
-                },
-                None => {
-                    champinium_core::feed::FeedEntry::undeclared(key, String::new(), Vec::new())
-                }
+            match by_cid.get(key.as_str()) {
+                Some(entry) => (*entry).clone(),
+                None => FeedEntry::undeclared(key, String::new(), Vec::new()),
             }
         })
         .collect()
+}
+
+/// `known` plus `entry`, which replaces an earlier declaration of the same content.
+fn with_entry(mut known: Vec<FeedEntry>, entry: FeedEntry) -> Vec<FeedEntry> {
+    known.retain(|e| e.cid != entry.cid);
+    known.push(entry);
+    known
 }
 
 /// Rediffuse périodiquement un feed avec métadonnées (titre/tags/provenance).
@@ -1049,4 +1112,111 @@ async fn connect_bootstraps(node: &Node, bootstraps: &[String]) -> Result<()> {
 fn print_identity(node: &Node, addr: &champinium_core::Multiaddr) {
     println!("PeerId: {}", node.peer_id());
     println!("Adresse: {addr}/p2p/{}", node.peer_id());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use champinium_core::content::cid_for;
+    use champinium_core::feed::{Provenance, ProvenanceMode};
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    fn declared(name: &str) -> FeedEntry {
+        FeedEntry {
+            cid: cid_for(name.as_bytes()).to_string(),
+            title: name.to_string(),
+            tags: vec!["demo".into()],
+            provenance: Provenance {
+                mode: ProvenanceMode::Generated,
+                tools: vec!["sora".into()],
+            },
+        }
+    }
+
+    fn titles(entries: &[FeedEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.title.as_str()).collect()
+    }
+
+    /// `add` in a new process, without any peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn declarations_are_reused_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open_isolated(dir.path()).await.unwrap();
+        node.publish_feed_with(&[declared("a")]).await.unwrap();
+        drop(node);
+
+        let node = Node::open_isolated(dir.path()).await.unwrap();
+        let known = known_own_entries(&node, SHORT, false).await.unwrap();
+        let entries = entries_for(&known, &[cid_for(b"a"), cid_for(b"new")]);
+        assert_eq!(titles(&entries), ["a", ""]);
+        assert_eq!(entries[0].tags, ["demo"]);
+        assert_eq!(entries[0].provenance, declared("a").provenance);
+        assert_eq!(entries[1].provenance, Provenance::undeclared());
+    }
+
+    /// Data directory created before the feed was saved: `.feed_seq` alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_feed_is_refused_unless_explicitly_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open_isolated(dir.path()).await.unwrap();
+        assert!(known_own_entries(&node, SHORT, false)
+            .await
+            .expect("a node that never published is not refused")
+            .is_empty());
+        drop(node);
+
+        std::fs::write(dir.path().join("blocks/.feed_seq"), "4").unwrap();
+        let node = Node::open_isolated(dir.path()).await.unwrap();
+        let error = known_own_entries(&node, SHORT, false)
+            .await
+            .expect_err("signed over declarations it cannot see");
+        let message = format!("{error:#}");
+        assert!(message.contains("fetch-feed"), "{message}");
+        assert!(message.contains("--allow-unknown-feed"), "{message}");
+        assert!(known_own_entries(&node, SHORT, true)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The override is about a lost feed, not about moderation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_key_is_refused_even_with_the_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open_isolated(dir.path()).await.unwrap();
+        node.publish_feed_with(&[declared("a")]).await.unwrap();
+        node.block_channel(node.peer_id()).await.unwrap();
+        assert!(known_own_entries(&node, SHORT, true).await.is_err());
+    }
+
+    /// Entries taken from the saved feed go through the denylist again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn content_blocked_since_is_not_published_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open_isolated(dir.path()).await.unwrap();
+        node.publish_feed_with(&[declared("a"), declared("b")])
+            .await
+            .unwrap();
+        let editor = load_or_generate(dir.path().join("editor.key")).unwrap();
+        let list =
+            Denylist::build_signed("t", &rfc3339_now(), &editor, 1, &[cid_for(b"a")], &[]).unwrap();
+        node.subscribe_denylist(&list).await.unwrap();
+        let known = known_own_entries(&node, SHORT, false).await.unwrap();
+        assert_eq!(titles(&known), ["b"]);
+    }
+
+    /// `ingest` publishes one content, but must not drop the others from the feed.
+    #[test]
+    fn ingest_keeps_earlier_declarations() {
+        let known = vec![declared("a"), declared("b")];
+        let entries = with_entry(known.clone(), declared("c"));
+        assert_eq!(titles(&entries), ["a", "b", "c"]);
+
+        // The same content ingested again: the new declaration wins, once.
+        let mut again = declared("a");
+        again.title = "a, second take".into();
+        let entries = with_entry(known, again);
+        assert_eq!(titles(&entries), ["b", "a, second take"]);
+    }
 }
