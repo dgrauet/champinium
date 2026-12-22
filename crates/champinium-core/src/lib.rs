@@ -30,6 +30,7 @@ pub mod ffi;
 pub mod identity;
 pub mod ingest;
 pub mod moderation;
+mod own_feed;
 pub mod p2p;
 pub mod paths;
 pub mod relay;

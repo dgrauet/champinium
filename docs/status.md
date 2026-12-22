@@ -284,7 +284,9 @@ sur deux machines physiques.
   feed signé du nœud lui-même et ceux de ses **abonnements** — corrige un
   écart où le record `/champinium/feed/<peerid>` d'un créateur hors ligne
   n'était jamais réannoncé (contrairement à ce que l'ADR 0007 supposait déjà
-  couvert), le laissant s'éteindre au TTL du `MemoryStore` Kademlia.
+  couvert), le laissant s'éteindre au TTL du `MemoryStore` Kademlia. The node's own
+  last feed is saved on disk (`.own_feed.json`), so this also holds after a restart, and
+  `add`/`ingest`/`serve` keep what was already declared (`docs/architecture.md` §9).
 - IPNS durable (#21) **fermée par l'ADR 0007** (différée : la durabilité
   pratique est déjà assurée par le point ci-dessus, l'interop IPFS public
   reste bloquée par ailleurs — voir [`docs/adr/0007-ipns-deferred.md`](docs/adr/0007-ipns-deferred.md)).

@@ -145,6 +145,7 @@ déplacer du contenu d'un champ à l'autre à signature constante
   entries[{cid, title, tags, provenance{mode, tools}}], signature}`. Versionné
   par `seq` **monotone et persisté** (`.feed_seq` à côté des blocs : un
   créateur qui redémarre ne régresse pas, sinon le LWW des pairs l'ignorerait).
+  The last signed feed is saved too (`.own_feed.json`, §9).
   Bornes vérifiées à la réception (titre ≤ 256, ≤ 16 tags). Le bloc `channel`
   porte l'identité éditoriale du créateur, signée avec le reste du feed (pas de
   canal séparé ni de confiance implicite) : nom ≤ 64, description ≤ 1024.
@@ -852,12 +853,30 @@ navigateur) est différé au packaging (Phase 6).
 ├── node.key                   identité Ed25519 (0600) → PeerId stable
 └── blocks/
     ├── <cid>                  un fichier par bloc (écrit atomiquement)
+    ├── .own_feed.json         last feed signed by this node
     └── .feed_seq              dernier seq de feed publié (LWW au redémarrage)
 ```
 
 Le catalogue, les scores gossip, les providers DHT et l'agrégat de rapports
 sont **volatils** (reconstruits par écoute / réannonce). C'est voulu : l'état
 qui compte vit dans le réseau, chaque nœud n'en garde qu'une vue.
+
+**Exception: the node's own feed.** No other node is bound to keep it, and it is the only record
+of what the creator declared (provenance, titles, tags).
+
+- `publish_feed_with` signs the feed, saves it atomically, then sends it. If the save fails, the
+  publication is refused.
+- The feed carries its own `seq` and is written before `.feed_seq`. After a crash between the two
+  writes, the highest `seq` wins, so no `seq` is lost or signed twice. A saved feed older than
+  `.feed_seq` is not the last one and is ignored.
+- At startup it goes back into the catalogue only if its signature is valid and its issuer is this
+  node. This happens before the startup purge (§7), so a ban or a local block of this node's own
+  key applies to it. An unusable file never prevents the node from starting.
+- `Node::own_feed` tells "never published" from "published, but the last feed is not known here"
+  (`OwnFeedUnknown`), which is the case of a data directory created before the feed was saved. The
+  CLI then looks for the feed on the network. If it is not found, `add` and `ingest` refuse to
+  publish (`--allow-unknown-feed` overrides this) and `serve` serves the blocks without
+  publishing a feed. `fetch-feed --issuer <own PeerId> --peer <multiaddr>` recovers and saves it.
 
 ## 10. Build, CI, releases
 

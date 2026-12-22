@@ -20,6 +20,7 @@ use crate::feed::{ChannelMeta, Feed, FeedEntry};
 use crate::identity;
 use crate::ingest::{self, HlsManifest, HlsSegment};
 use crate::moderation::{Applied, Denylist, Moderation};
+use crate::own_feed;
 use crate::report::{Report, ReportBook, ReportTally};
 use crate::seeding::{self, eviction_order, SeedIndex, SeededPublication};
 use crate::stream::{self, StreamSession, StreamSessionInfo, StreamStatus};
@@ -894,7 +895,17 @@ impl Node {
 
         // Reprend le seq de feed là où il s'était arrêté (sinon un nœud redémarré
         // republierait un seq plus petit, ignoré par le LWW des catalogues pairs).
-        let feed_seq = Arc::new(Mutex::new(load_feed_seq(&blockstore)));
+        // The matching feed goes back into the catalogue, before the startup purge below so
+        // that a ban on this node's own key applies to it like to any other issuer.
+        let (last_seq, own_feed) = own_feed::load(blockstore.root(), &peer_id);
+        let feed_seq = Arc::new(Mutex::new(last_seq));
+        if let Some(feed) = own_feed {
+            catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .apply(feed, &HashSet::new())?;
+        }
+        let own_key_blocked = is_key_blocked_inner(&moderation, &blocked_channels, &peer_id);
         // Recharge le profil de channel persisté (identité éditoriale, spec
         // channels §1) : un profil corrompu ne doit pas empêcher le démarrage.
         let channel_profile = Arc::new(Mutex::new(load_channel_profile(&blockstore)));
@@ -932,8 +943,9 @@ impl Node {
         // stopped between the ban and its purge, and a list already known is `Stale` when it is
         // fetched again, so nothing else would purge it. Done before the node is returned (hence
         // before any `listen`) and before the seed loop starts, so the banned stock is never
-        // served. A failure must not prevent the node from starting.
-        if cached_list_applied {
+        // served. A failure must not prevent the node from starting. The purge also removes this
+        // node's own feed, just loaded, when its key is blocked by a local block alone.
+        if cached_list_applied || own_key_blocked {
             match purge_after_denylist_inner(&moderation_state).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("startup: {n} blocks purged by the cached denylists"),
@@ -1601,29 +1613,39 @@ impl Node {
     /// (`/champinium/tag/<tag>`) pour la découverte hors gossip. Le `seq` est
     /// incrémenté à chaque appel.
     pub async fn publish_feed_with(&self, entries: &[FeedEntry]) -> CoreResult<()> {
-        // Incrément et persistance sous le même verrou : deux publications
-        // concurrentes ne peuvent pas réordonner le seq écrit sur disque (sinon,
-        // au redémarrage, on republierait un seq déjà vu, ignoré par le LWW).
-        let seq = {
-            let mut guard = self
+        let profile = self.channel_profile();
+        let subs = self.subscriptions_snapshot();
+        // Signed, saved and applied under one lock, so that two concurrent publications can
+        // neither share a seq nor be saved out of order. The feed is saved before anything is
+        // sent: a publication that cannot be remembered is refused, otherwise its declarations
+        // would be lost at the next restart. It is verified first, so that a feed out of bounds
+        // cannot replace the last good one.
+        let (feed, changed) = {
+            let mut last_seq = self
                 .feed_seq
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard += 1;
-            if let Err(e) = std::fs::write(feed_seq_path(&self.blockstore), guard.to_string()) {
-                tracing::warn!("persistance du seq de feed échouée: {e}");
-            }
-            *guard
+            // The catalogue can be ahead if this identity also published from elsewhere. Its lock
+            // is not held during the disk write: the network loop needs it.
+            let known = self
+                .catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .feed_for(&self.peer_id)
+                .map_or(0, |f| f.seq);
+            let seq = known.max(*last_seq) + 1;
+            let feed = Feed::build_signed_with(&self.keypair, seq, &profile, entries)?;
+            feed.verify()?;
+            own_feed::save(self.blockstore.root(), &feed)?;
+            *last_seq = seq;
+            // Le créateur figure dans son propre catalogue.
+            let changed = self
+                .catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .apply(feed.clone(), &subs)?;
+            (feed, changed)
         };
-        let profile = self.channel_profile();
-        let feed = Feed::build_signed_with(&self.keypair, seq, &profile, entries)?;
-        // Le créateur figure dans son propre catalogue.
-        let subs = self.subscriptions_snapshot();
-        let changed = self
-            .catalog
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .apply(feed.clone(), &subs)?;
         if changed {
             let _ = self.catalog_events.send(());
         }
@@ -1661,6 +1683,51 @@ impl Node {
         let (tx, rx) = oneshot::channel();
         self.send(Command::PublishFeed { data, tx }).await?;
         rx.await.map_err(|_| CoreError::Shutdown)?
+    }
+
+    /// Last feed signed by this node, `None` if it never published.
+    ///
+    /// Fails with [`CoreError::OwnFeedUnknown`] when it did publish but the last feed is not
+    /// known here: data directory older than the saved feed, damaged file, or only an older
+    /// version seen on the network. Publishing replaces the whole feed, so a caller that extends
+    /// it must not go on from there: it would sign over declarations it cannot see.
+    /// [`Node::fetch_feed`] on this node's own id recovers it from the network.
+    pub fn own_feed(&self) -> CoreResult<Option<Feed>> {
+        if self.is_key_blocked(&self.peer_id) {
+            return Err(CoreError::Moderated(self.peer_id.to_string()));
+        }
+        // Same lock order as `publish_feed_with`: never between a seq and its feed.
+        let last_seq = self
+            .feed_seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let feed = self
+            .catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .feed_for(&self.peer_id)
+            .filter(|f| f.seq >= *last_seq)
+            .cloned();
+        if feed.is_none() && *last_seq > 0 {
+            return Err(CoreError::OwnFeedUnknown { seq: *last_seq });
+        }
+        Ok(feed)
+    }
+
+    /// Saves this node's own feed when it comes back from the network, unless it is older than
+    /// the last one signed here. Best-effort: the catalogue already has it for this run.
+    fn keep_own_feed(&self, feed: &Feed) {
+        let mut last_seq = self
+            .feed_seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if feed.seq < *last_seq {
+            return;
+        }
+        match own_feed::save(self.blockstore.root(), feed) {
+            Ok(()) => *last_seq = feed.seq,
+            Err(e) => tracing::warn!("saving the recovered feed failed: {e}"),
+        }
     }
 
     /// Recherche **locale** dans le catalogue reconstruit (titres, tags).
@@ -1718,8 +1785,10 @@ impl Node {
     /// l'applique au catalogue local. Renvoie `None` si aucun feed valide
     /// trouvé, **ou** si l'émetteur est une clé bloquée (checkpoint
     /// modération, voir `fetch_feed_inner`).
+    ///
+    /// This node's own feed is also saved on disk (see [`Node::own_feed`]).
     pub async fn fetch_feed(&self, issuer: PeerId) -> CoreResult<Option<Feed>> {
-        fetch_feed_inner(
+        let feed = fetch_feed_inner(
             &self.cmd_tx,
             &self.catalog,
             &self.catalog_events,
@@ -1728,7 +1797,11 @@ impl Node {
             &self.blocked_channels,
             issuer,
         )
-        .await
+        .await?;
+        if let Some(feed) = feed.as_ref().filter(|_| issuer == self.peer_id) {
+            self.keep_own_feed(feed);
+        }
+        Ok(feed)
     }
 
     /// Résout un aperçu de channel par lien (spec 2026-07-23, partie A) :
@@ -2602,23 +2675,13 @@ impl Node {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = meta;
 
-        // Republie le feed courant (mêmes entries) pour propager le profil.
-        let own = self
-            .catalog_entries()
-            .into_iter()
-            .find(|e| e.issuer == self.peer_id());
-        if let Some(entry) = own {
-            let entries: Vec<FeedEntry> = entry
-                .items
-                .iter()
-                .map(|i| FeedEntry {
-                    cid: i.cid.to_string(),
-                    title: i.title.clone(),
-                    tags: i.tags.clone(),
-                    provenance: i.provenance.clone(),
-                })
-                .collect();
-            self.publish_feed_with(&entries).await?;
+        // Republie le feed courant (mêmes entries) pour propager le profil. If the last feed is
+        // not known here, signing an older one again would undo later publications: the profile
+        // then goes out with the next publication.
+        match self.own_feed() {
+            Ok(Some(feed)) => self.publish_feed_with(&feed.entries).await?,
+            Ok(None) => {}
+            Err(e) => tracing::warn!("profile saved but not republished: {e}"),
         }
         Ok(())
     }
@@ -2921,20 +2984,6 @@ impl Node {
     async fn send(&self, cmd: Command) -> CoreResult<()> {
         self.cmd_tx.send(cmd).await.map_err(|_| CoreError::Shutdown)
     }
-}
-
-/// Chemin du compteur de `seq` de feed persisté (à côté des blocs ; ignoré par
-/// `Blockstore::list` car ce n'est pas un nom de CID valide).
-fn feed_seq_path(blockstore: &Blockstore) -> PathBuf {
-    blockstore.root().join(".feed_seq")
-}
-
-/// Charge le dernier `seq` de feed persisté (0 si absent/illisible).
-fn load_feed_seq(blockstore: &Blockstore) -> u64 {
-    std::fs::read_to_string(feed_seq_path(blockstore))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
 }
 
 /// Chemin du profil de channel persisté (identité éditoriale, spec channels §1).

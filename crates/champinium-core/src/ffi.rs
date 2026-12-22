@@ -44,7 +44,9 @@ impl From<crate::CoreError> for FfiError {
             // L'intégrité échoue sur des octets reçus du réseau : côté front,
             // c'est un incident de transfert, pas une entrée invalide.
             E::Network(_) | E::IntegrityMismatch => FfiError::Network { msg },
-            E::NoProviders(_) | E::BlockNotFound(_) => FfiError::NotFound { msg },
+            E::NoProviders(_) | E::BlockNotFound(_) | E::OwnFeedUnknown { .. } => {
+                FfiError::NotFound { msg }
+            }
             E::Cid(_) | E::Moderation(_) => FfiError::InvalidInput { msg },
             E::Io(_) | E::Identity(_) | E::Ingest(_) | E::Shutdown => FfiError::Internal { msg },
         }
