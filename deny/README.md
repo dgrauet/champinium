@@ -57,6 +57,8 @@ sans nouvelle release.
 - Bornes anti-abus : taille JSON ≤ 1 Mio (`MAX_DENYLIST_SIZE`), `entries` +
   `key_entries` cumulés ≤ 65 536 (`MAX_DENYLIST_ENTRIES`) — vérifiées avant
   tout parsing/prise en compte, y compris à l'entrée du record DHT.
+- In practice the size limit comes first: 1 MiB holds about 16,600 CIDs. The DHT carries lists up
+  to that size.
 
 > Une denylist par clé bloque un émetteur nommément désigné (identité vérifiée
 > par sa clé). Elle ne fabrique **pas** de liste de CIDs bloqués dérivée des

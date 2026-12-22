@@ -548,6 +548,9 @@ vu sur le réseau. D'où le choix **réputationnel primaire** : bannir un
   (`Node::publish_denylist`), filtrée à l'entrée (taille ≤ `MAX_DENYLIST_SIZE`
   = 1 Mio, signature, émetteur = clé). Bornes : `entries` + `key_entries`
   cumulés ≤ `MAX_DENYLIST_ENTRIES` = 65 536.
+- **DHT record size**: `MAX_KAD_PACKET_SIZE` (4 MiB + 64 KiB) lets the DHT carry any feed that
+  gossip accepts and any list within the bounds above. `MAX_DHT_STORE_BYTES` (about 1.6 GB) bounds
+  the total stored in memory for other peers.
 - **Souscription par éditeur** (`subscribe_denylist_issuer`, persistance
   `.denylist_issuers`) : fetch immédiat, suivi **périodique**
   (`FOLLOW_INTERVAL`, même boucle que les abonnements de channel), rattrapage

@@ -72,6 +72,19 @@ const MAX_FEED_SIZE: usize = 4 * 1024 * 1024;
 const MAX_PROVIDED_KEYS: usize = 1_000_000;
 /// Nombre max de records DHT stockés localement (feeds d'autres créateurs).
 const MAX_DHT_RECORDS: usize = 100_000;
+/// Largest Kademlia message this node accepts. libp2p-kad defaults to 16 KiB and only the
+/// receiver enforces it: a larger record was dropped on arrival while its publisher saw a
+/// success. Sized so that the DHT carries whatever a publication accepts: a feed up to the
+/// gossip limit ([`MAX_FEED_SIZE`]), hence also a denylist up to
+/// [`crate::moderation::MAX_DENYLIST_SIZE`], plus 64 KiB for the rest of the message (key,
+/// closer peers and their addresses).
+const MAX_KAD_PACKET_SIZE: usize = MAX_FEED_SIZE + 64 * 1024;
+/// Total size of the records stored on behalf of other peers. The store is in memory and only
+/// bounds the number of records and the size of each one; signing keys are free, so without
+/// this budget [`MAX_KAD_PACKET_SIZE`] would let strangers fill 100,000 x 4 MiB. The value is
+/// the ceiling that the 16 KiB packet size used to impose (about 1.6 GB): larger records do not
+/// raise the worst case.
+const MAX_DHT_STORE_BYTES: usize = MAX_DHT_RECORDS * 16 * 1024;
 
 /// Bootstraps compilés (ADR 0013). Le binaire est la confiance : liste non
 /// signée, vide tant qu'aucun bootstrap public n'existe.
@@ -242,6 +255,7 @@ impl Behaviour {
         // (voir `EventLoop::handle_inbound_kad_request`).
         let mut kad_cfg = kad::Config::new(StreamProtocol::new(KAD_PROTOCOL));
         kad_cfg.set_record_filtering(kad::StoreInserts::FilterBoth);
+        kad_cfg.set_max_packet_size(MAX_KAD_PACKET_SIZE);
         let store_cfg = kad::store::MemoryStoreConfig {
             max_provided_keys: MAX_PROVIDED_KEYS,
             max_records: MAX_DHT_RECORDS,
@@ -4728,6 +4742,17 @@ fn should_store_denylist_record(incoming: &Denylist, stored: Option<&Denylist>) 
     }
 }
 
+/// True if storing `record` keeps the store within `budget` bytes. The version it replaces, if
+/// any, does not count.
+fn fits_dht_budget(store: &MemoryStore, record: &kad::Record, budget: usize) -> bool {
+    let others: usize = store
+        .records()
+        .filter(|r| r.key != record.key)
+        .map(|r| r.value.len())
+        .sum();
+    others.saturating_add(record.value.len()) <= budget
+}
+
 /// Valide un record DHT entrant avant stockage : la clé doit être une clé de
 /// feed, la valeur un feed signé dont l'émetteur correspond au `<peerid>` de la
 /// clé. Les records applicatifs sont **deux** : les feeds (ici) et les
@@ -5089,6 +5114,19 @@ impl EventLoop {
             .report_message_validation_result(message_id, propagation_source, acceptance);
     }
 
+    /// Stores a record received from a peer, already validated by the caller, within
+    /// [`MAX_DHT_STORE_BYTES`].
+    fn store_inbound_record(&mut self, record: kad::Record) {
+        let store = self.swarm.behaviour_mut().kademlia.store_mut();
+        if !fits_dht_budget(store, &record, MAX_DHT_STORE_BYTES) {
+            tracing::debug!("DHT record refused: store budget reached");
+            return;
+        }
+        if let Err(e) = store.put(record) {
+            tracing::debug!("record DHT refusé par le store: {e}");
+        }
+    }
+
     /// Stores DHT entrants (mode `StoreInserts::FilterBoth` : rien n'est stocké
     /// automatiquement). Seul un record applicatif **valide** est stocké — feed
     /// signé cohérent avec la clé `/champinium/feed/<peerid>`, ou denylist
@@ -5119,17 +5157,12 @@ impl EventLoop {
                         .get(&key)
                         .and_then(|r| parse_valid_denylist_record(&r));
                     if should_store_denylist_record(&incoming, stored.as_ref()) {
-                        if let Err(e) = self.swarm.behaviour_mut().kademlia.store_mut().put(record)
-                        {
-                            tracing::debug!("record DHT refusé par le store: {e}");
-                        }
+                        self.store_inbound_record(record);
                     } else {
                         tracing::debug!("record de denylist rétrogradé ignoré");
                     }
                 } else if is_valid_feed_record(&record) {
-                    if let Err(e) = self.swarm.behaviour_mut().kademlia.store_mut().put(record) {
-                        tracing::debug!("record DHT refusé par le store: {e}");
-                    }
+                    self.store_inbound_record(record);
                 } else {
                     tracing::debug!("record DHT invalide ignoré");
                 }
@@ -5337,6 +5370,21 @@ mod tests {
     use super::*;
     use crate::blockstore::Blockstore;
     use crate::content::cid_for;
+
+    /// The byte budget bounds the whole store, and replacing a record only counts its new size:
+    /// a full store must still accept the next version of a list it already holds.
+    #[test]
+    fn dht_budget_counts_the_other_records_only() {
+        let mut store = MemoryStore::new(PeerId::random());
+        let record = |key: &[u8], len: usize| kad::Record::new(key.to_vec(), vec![0u8; len]);
+        store.put(record(b"a", 60)).unwrap();
+        store.put(record(b"b", 30)).unwrap();
+
+        assert!(fits_dht_budget(&store, &record(b"c", 10), 100));
+        assert!(!fits_dht_budget(&store, &record(b"c", 11), 100));
+        assert!(fits_dht_budget(&store, &record(b"a", 70), 100));
+        assert!(!fits_dht_budget(&store, &record(b"a", 71), 100));
+    }
 
     /// La DHT Champinium ne doit PAS parler `/ipfs/kad/1.0.0` (le protocole par
     /// défaut de libp2p-kad) : rejoindre la DHT IPFS publique par accident
